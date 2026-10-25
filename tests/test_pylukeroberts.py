@@ -1,50 +1,129 @@
-"""Byte-level tests for the Luke Roberts BLE protocol implementation.
+"""Tests for the Luke Roberts BLE protocol implementation.
 
-Every expected command is taken verbatim from docs/LR BT API v1.6.pdf.
+Every expected command is taken verbatim from docs/LR BT API v1.6.pdf. The
+``client`` fixture simulates the lamp: each write is answered with an
+indication on the external API characteristic, like the real device does.
 """
 
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from bleak.exc import BleakError
 
-from pylukeroberts import LUVOLAMP, LuvoLamp, Scene, find_lamp
+import pylukeroberts
+from pylukeroberts import (
+    Downlight,
+    LukeRobertsConnectionError,
+    LukeRobertsError,
+    LukeRobertsForbiddenError,
+    LukeRobertsInvalidIdError,
+    LuvoLamp,
+    Scene,
+    Uplight,
+    find_lamp,
+)
+from pylukeroberts import pylukeroberts as module
 from pylukeroberts.const import CHARACTERISTIC_UUID, CURRENTSCENE_UUID
 from pylukeroberts.pylukeroberts import as_bytes, hue_to_bytes, percent_as_byte
 
+Responder = Callable[[bytes], "bytes | None"]
+
+
+class FakeLamp:
+    """Answers writes with indications after an optional latency."""
+
+    def __init__(self) -> None:
+        self.responses: dict[bytes, bytes | None] = {}
+        self.responder: Responder | None = None
+        self.latency = 0.0
+        self.current_scene = 0
+        self.client = MagicMock()
+        self.client.address = "AA:BB:CC:DD:EE:FF"
+        self.client.is_connected = True
+        self.client.disconnect = AsyncMock(side_effect=self._disconnect)
+        self.client.write_gatt_char = AsyncMock(side_effect=self._write)
+        self.client.read_gatt_char = AsyncMock(side_effect=self._read)
+        self.client.start_notify = AsyncMock()
+        self.client.stop_notify = AsyncMock()
+
+    async def _disconnect(self) -> None:
+        self.client.is_connected = False
+
+    async def _read(self, uuid: str) -> bytearray:
+        assert uuid == CURRENTSCENE_UUID
+        return bytearray([self.current_scene])
+
+    async def _write(self, char_specifier: str, data: bytes, response: bool) -> None:
+        assert char_specifier == CHARACTERISTIC_UUID
+        assert response is True
+        data = bytes(data)
+        if self.responder is not None:
+            answer = self.responder(data)
+        else:
+            answer = self.responses.get(data, b"\x00")
+        if answer is None:
+            return
+        callback = self.client.start_notify.call_args.args[1]
+        loop = asyncio.get_running_loop()
+        loop.call_later(self.latency, callback, None, bytearray(answer))
+
+    def written(self) -> list[bytes]:
+        return [
+            bytes(call.kwargs["data"])
+            for call in self.client.write_gatt_char.call_args_list
+        ]
+
 
 @pytest.fixture
-def client():
-    client = MagicMock()
-    client.address = "AA:BB:CC:DD:EE:FF"
-    client.is_connected = True
-    client.connect = AsyncMock()
-    client.disconnect = AsyncMock()
-    client.write_gatt_char = AsyncMock()
-    client.read_gatt_char = AsyncMock()
-    client.start_notify = AsyncMock()
-    client.stop_notify = AsyncMock()
-    return client
+def fake() -> FakeLamp:
+    return FakeLamp()
 
 
 @pytest.fixture
-def lamp(client):
+def client(fake: FakeLamp) -> MagicMock:
+    return fake.client
+
+
+@pytest.fixture
+def device() -> MagicMock:
+    device = MagicMock()
+    device.address = "AA:BB:CC:DD:EE:FF"
+    device.name = "Luvo"
+    return device
+
+
+@pytest.fixture
+def establish(client):
+    def fresh_connection(*args, **kwargs):
+        client.is_connected = True
+        return client
+
     with patch(
         "pylukeroberts.pylukeroberts.establish_connection",
-        new=AsyncMock(return_value=client),
+        new=AsyncMock(side_effect=fresh_connection),
     ) as establish:
-        device = MagicMock()
-        device.address = "AA:BB:CC:DD:EE:FF"
-        device.name = "Luvo"
-        lamp = LuvoLamp(device)
-        lamp.establish_mock = establish
-        yield lamp
+        yield establish
 
 
-def written_commands(client) -> list[bytes]:
-    return [
-        bytes(call.kwargs["data"])
-        for call in client.write_gatt_char.call_args_list
-    ]
+@pytest.fixture
+async def lamp(establish, device):
+    lamp = LuvoLamp(device)
+    lamp.establish_mock = establish
+    yield lamp
+    await lamp.stop()
+
+
+def scene_chain(fake: FakeLamp, scenes: dict[int, tuple[int, bytes]]) -> None:
+    """Answer Query Scene for id -> (next id, name bytes)."""
+    for scene_id, (next_id, name) in scenes.items():
+        fake.responses[bytes([0xA0, 0x01, 0x01, scene_id])] = (
+            bytes([0x00, 0x01, next_id]) + name
+        )
 
 
 # --- helpers ---------------------------------------------------------------
@@ -72,68 +151,187 @@ def test_as_bytes_is_big_endian():
     assert as_bytes(0x62D7) == b"\x62\xd7"
 
 
-def test_luvolamp_alias():
-    assert LUVOLAMP is LuvoLamp
+def test_luvolamp_alias_is_deprecated():
+    with pytest.warns(DeprecationWarning):
+        assert pylukeroberts.LUVOLAMP is LuvoLamp
+    with pytest.warns(DeprecationWarning):
+        assert module.LUVOLAMP is LuvoLamp
+
+
+def test_packet_validation():
+    with pytest.raises(ValueError):
+        Uplight(hue=400, saturation=0, brightness=0)
+    with pytest.raises(ValueError):
+        Uplight(hue=0, saturation=256, brightness=0)
+    with pytest.raises(ValueError):
+        Downlight(kelvin=2000, brightness=0)
+    with pytest.raises(ValueError):
+        Downlight(kelvin=3000, brightness=-1)
 
 
 # --- connection management ---------------------------------------------------
 
 
-async def test_connection_is_reused_between_commands(lamp, client):
+async def test_connection_is_reused_and_subscribed_once(lamp, client):
     await lamp.set_brightness(10)
     await lamp.set_brightness(20)
     lamp.establish_mock.assert_awaited_once()
+    client.start_notify.assert_awaited_once()
+    assert client.start_notify.call_args.args[0] == CHARACTERISTIC_UUID
     client.disconnect.assert_not_awaited()
     assert lamp.is_connected
 
 
-async def test_idle_timer_armed_after_command(lamp, client):
+async def test_ble_device_callback_is_used(establish, device):
+    newer = MagicMock(address=device.address, name="Luvo")
+    lamp = LuvoLamp(device, ble_device_callback=lambda: newer)
     await lamp.set_brightness(10)
-    assert lamp._disconnect_timer is not None
+    assert establish.call_args.args[1] is newer
+    assert establish.call_args.kwargs["ble_device_callback"]() is newer
+    await lamp.stop()
+
+
+async def test_idle_timer_armed_after_command(lamp):
+    await lamp.set_brightness(10)
+    assert lamp._idle_timer is not None
+
+
+async def test_idle_disconnect_after_delay(establish, device, client):
+    lamp = LuvoLamp(device, disconnect_delay=0.01)
+    await lamp.set_brightness(10)
+    await asyncio.sleep(0.05)
+    client.disconnect.assert_awaited_once()
+    assert not lamp.is_connected
+
+
+async def test_idle_timer_paused_during_long_scene_query(establish, device, fake):
+    """Regression: the idle timer used to fire in the middle of a scene query."""
+    lamp = LuvoLamp(device, disconnect_delay=0.02)
+    fake.latency = 0.01
+    scene_chain(
+        fake,
+        {i: (i + 1 if i < 9 else 0xFF, f"S{i}".encode()) for i in range(10)},
+    )
+    await lamp.update_scenes()  # takes ~0.1 s, five times the idle delay
+    assert len(lamp.scenes) == 10
+    fake.client.disconnect.assert_not_awaited()
+    await lamp.stop()
 
 
 async def test_stop_disconnects_and_cancels_timer(lamp, client):
     await lamp.set_brightness(10)
     await lamp.stop()
     client.disconnect.assert_awaited_once()
-    assert lamp._disconnect_timer is None
+    assert lamp._idle_timer is None
     assert not lamp.is_connected
 
 
 async def test_reconnects_after_external_disconnect(lamp, client):
     await lamp.set_brightness(10)
-    # simulate the lamp dropping the connection (8s inactivity timeout)
-    lamp._handle_disconnect(client)
+    lamp._handle_disconnect(client)  # lamp dropped the link (8 s timeout)
     assert not lamp.is_connected
     await lamp.set_brightness(20)
     assert lamp.establish_mock.await_count == 2
+    assert client.start_notify.await_count == 2
 
 
-async def test_disconnects_after_write_failure(lamp, client):
-    client.write_gatt_char.side_effect = OSError("gatt error")
-    with pytest.raises(OSError):
+async def test_write_failure_raises_connection_error(lamp, client):
+    client.write_gatt_char.side_effect = BleakError("gatt error")
+    with pytest.raises(LukeRobertsConnectionError):
         await lamp.set_brightness(10)
     client.disconnect.assert_awaited_once()
     assert not lamp.is_connected
 
 
+async def test_connect_failure_raises_connection_error(lamp):
+    lamp.establish_mock.side_effect = BleakError("not found")
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.set_brightness(10)
+
+
+async def test_disconnect_while_waiting_for_response(lamp, fake, client):
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = None  # never answers
+
+    async def drop_soon():
+        await asyncio.sleep(0.01)
+        lamp._handle_disconnect(client)
+
+    task = asyncio.create_task(drop_soon())
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.ping()
+    await task
+
+
+async def test_idle_disconnect_swallows_transport_errors(lamp, client):
+    await lamp.set_brightness(10)
+    client.disconnect.side_effect = OSError("dbus went away")
+    lamp._cancel_idle_timer()
+    await lamp._idle_disconnect()
+    client.disconnect.assert_awaited_once()
+
+
+# --- status codes --------------------------------------------------------------
+
+
+async def test_forbidden_status_raises(lamp, fake, client):
+    fake.responses[bytes([0xA0, 0x01, 0x03, 10])] = b"\xfc"
+    with pytest.raises(LukeRobertsForbiddenError) as err:
+        await lamp.set_brightness(10)
+    assert err.value.status == 0xFC
+    # a rejected command is not a transport problem: keep the connection
+    client.disconnect.assert_not_awaited()
+
+
+async def test_missing_status_is_tolerated_and_warned_once(lamp, fake, caplog):
+    fake.responder = lambda data: None
+    with (
+        patch.object(module, "COMMAND_RESPONSE_TIMEOUT", 0.01),
+        caplog.at_level(logging.WARNING),
+    ):
+        await lamp.set_brightness(10)
+        await lamp.set_brightness(20)
+    assert sum("status indication" in r.message for r in caplog.records) == 1
+
+
+async def test_concurrent_commands_are_serialized(lamp, fake):
+    """Regression: a command reply used to be parsed as a scene response."""
+    fake.latency = 0.005
+    scene_chain(
+        fake,
+        {0: (3, b"Off"), 3: (7, b"Lesen"), 7: (0xFF, b"Entspannen")},
+    )
+    await asyncio.gather(
+        lamp.update_scenes(), lamp.set_brightness(50), lamp.select_scene(3)
+    )
+    assert [s.name for s in lamp.scenes] == ["Off", "Lesen", "Entspannen"]
+    assert lamp.current_scene_id == 3
+
+
 # --- commands on the wire ----------------------------------------------------
 
 
-async def test_select_scene(lamp, client):
+async def test_select_scene(lamp, fake):
     await lamp.select_scene(12)
     # 05 Select Scene: A0 02 05 II
-    assert written_commands(client) == [bytes([0xA0, 0x02, 0x05, 12])]
+    assert fake.written() == [bytes([0xA0, 0x02, 0x05, 12])]
     assert lamp.is_on
     assert lamp.current_scene_id == 12
 
 
-async def test_switch_off_and_on(lamp, client):
+async def test_select_unknown_scene_raises(lamp, fake):
+    fake.responses[bytes([0xA0, 0x02, 0x05, 99])] = b"\x84"
+    with pytest.raises(LukeRobertsInvalidIdError):
+        await lamp.select_scene(99)
+
+
+async def test_switch_off_and_on_reads_default_scene(lamp, fake):
     await lamp.switch_off()
     assert not lamp.is_on
+    fake.current_scene = 4
     await lamp.switch_on()
     assert lamp.is_on
-    assert written_commands(client) == [
+    assert lamp.current_scene_id == 4  # read back, not left stale
+    assert fake.written() == [
         bytes([0xA0, 0x02, 0x05, 0x00]),
         bytes([0xA0, 0x02, 0x05, 0xFF]),
     ]
@@ -145,11 +343,25 @@ async def test_select_scene_invalid_id_does_not_connect(lamp):
     lamp.establish_mock.assert_not_awaited()
 
 
-async def test_set_brightness_sends_raw_percent(lamp, client):
+async def test_next_scene_by_brightness(lamp, fake):
+    fake.current_scene = 5
+    await lamp.next_scene_by_brightness(-1)
+    await lamp.next_scene_by_brightness(1)
+    # 06 Next Scene by Brightness: A0 02 06 DD, DD signed
+    assert fake.written() == [
+        bytes([0xA0, 0x02, 0x06, 0xFF]),
+        bytes([0xA0, 0x02, 0x06, 0x01]),
+    ]
+    assert lamp.current_scene_id == 5
+    with pytest.raises(ValueError):
+        await lamp.next_scene_by_brightness(2)
+
+
+async def test_set_brightness_sends_raw_percent(lamp, fake):
     await lamp.set_brightness(50)
     await lamp.set_brightness(100)
     # 03 Modify Brightness: A0 01 03 PP with PP in percent 0..100
-    assert written_commands(client) == [
+    assert fake.written() == [
         bytes([0xA0, 0x01, 0x03, 50]),
         bytes([0xA0, 0x01, 0x03, 100]),
     ]
@@ -161,118 +373,125 @@ async def test_set_brightness_invalid_does_not_connect(lamp):
     lamp.establish_mock.assert_not_awaited()
 
 
-async def test_set_relative_brightness_uses_v2_and_twos_complement(lamp, client):
+async def test_set_relative_brightness_uses_v2_and_twos_complement(lamp, fake):
     await lamp.set_relative_brightness(-40)
     await lamp.set_relative_brightness(60)
     # 08 Relative Brightness: A0 02 08 PP with PP as 8-bit two's complement
-    assert written_commands(client) == [
+    assert fake.written() == [
         bytes([0xA0, 0x02, 0x08, 0xD8]),
-        bytes([0xA0, 0x02, 0x08, 60]),
+        bytes([0xA0, 0x02, 0x08, 0x3C]),
     ]
-
-
-async def test_set_relative_brightness_invalid_does_not_connect(lamp):
     with pytest.raises(ValueError):
-        await lamp.set_relative_brightness(-101)
-    lamp.establish_mock.assert_not_awaited()
+        await lamp.set_relative_brightness(101)
 
 
-async def test_set_hue(lamp, client):
-    await lamp.set_hue(hue=139, saturation=100, brightness=4)
-    # 02 Immediate Light: A0 01 02 XX DD DD SS HH HH BB
-    # hue 139 deg -> int(139 / 360 * 65535) = 25303 = 0x62D7
-    # saturation 100% -> 255, brightness 4% -> 10, duration 0
-    assert written_commands(client) == [
-        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0xFF, 0x62, 0xD7, 0x0A])
+async def test_set_color_temperature(lamp, fake):
+    await lamp.set_color_temperature(3000)
+    # 04 Modify Color Temperature: A0 01 04 KK KK
+    assert fake.written() == [bytes([0xA0, 0x01, 0x04, 0x0B, 0xB8])]
+    with pytest.raises(ValueError):
+        await lamp.set_color_temperature(2000)
+
+
+async def test_adjust_color_temperature(lamp, fake):
+    await lamp.adjust_color_temperature(-300)
+    await lamp.adjust_color_temperature(500)
+    # 07 Adjust Color Temperature: A0 02 07 KK KK, signed increment
+    assert fake.written() == [
+        bytes([0xA0, 0x02, 0x07, 0xFE, 0xD4]),
+        bytes([0xA0, 0x02, 0x07, 0x01, 0xF4]),
     ]
+    with pytest.raises(ValueError):
+        await lamp.adjust_color_temperature(40000)
 
 
-async def test_set_hue_duration(lamp, client):
-    await lamp.set_hue(hue=0, saturation=0, brightness=100, duration_ms=1000)
-    assert written_commands(client) == [
-        bytes([0xA0, 0x01, 0x02, 0x01, 0x03, 0xE8, 0x00, 0x00, 0x00, 0xFF])
+async def test_set_hue(lamp, fake):
+    await lamp.set_hue(hue=180, saturation=100, brightness=50, duration_ms=1000)
+    # 02 Immediate Light, uplight packet: A0 01 02 01 DD DD SS HH HH BB
+    assert fake.written() == [
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x03, 0xE8, 0xFF, 0x7F, 0xFF, 0x7F])
     ]
 
 
 async def test_set_hue_invalid_does_not_connect(lamp):
     with pytest.raises(ValueError):
-        await lamp.set_hue(hue=400, saturation=50, brightness=50)
+        await lamp.set_hue(hue=361, saturation=0, brightness=0)
+    with pytest.raises(ValueError):
+        await lamp.set_hue(hue=0, saturation=0, brightness=0, duration_ms=70000)
     lamp.establish_mock.assert_not_awaited()
 
 
-async def test_set_color_temperature(lamp, client):
-    await lamp.set_color_temperature(3000)
-    # 04 Modify Color Temperature: A0 01 04 KK KK
-    assert written_commands(client) == [bytes([0xA0, 0x01, 0x04, 0x0B, 0xB8])]
+async def test_set_downlight(lamp, fake):
+    await lamp.set_downlight(kelvin=3000, brightness=50)
+    # 02 Immediate Light, downlight packet: A0 01 02 02 DD DD KK KK BB
+    assert fake.written() == [
+        bytes([0xA0, 0x01, 0x02, 0x02, 0x00, 0x00, 0x0B, 0xB8, 0x7F])
+    ]
 
 
-async def test_set_color_temperature_out_of_range(lamp):
+async def test_set_downlight_invalid_does_not_connect(lamp):
     with pytest.raises(ValueError):
-        await lamp.set_color_temperature(5000)
+        await lamp.set_downlight(kelvin=5000, brightness=50)
+    with pytest.raises(ValueError):
+        await lamp.set_downlight(kelvin=3000, brightness=101)
+    with pytest.raises(ValueError):
+        await lamp.set_downlight(kelvin=3000, brightness=50, duration_ms=70000)
     lamp.establish_mock.assert_not_awaited()
 
 
-# --- current scene ----------------------------------------------------------
-
-
-async def test_update_current_scene(lamp, client):
-    client.read_gatt_char.return_value = b"\x05"
-    await lamp.update_current_scene()
-    client.read_gatt_char.assert_awaited_once_with(CURRENTSCENE_UUID)
-    assert lamp.current_scene_id == 5
-    assert lamp.is_on
-    client.disconnect.assert_not_awaited()
-
-
-async def test_update_current_scene_off(lamp, client):
-    client.read_gatt_char.return_value = b"\x00"
-    await lamp.update_current_scene()
-    assert lamp.current_scene_id == 0
-    assert not lamp.is_on
-
-
-async def test_update_current_scene_disconnects_on_error(lamp, client):
-    client.read_gatt_char.side_effect = OSError("gatt error")
-    with pytest.raises(OSError):
-        await lamp.update_current_scene()
-    client.disconnect.assert_awaited_once()
-
-
-def test_get_current_scene_compat(lamp):
-    lamp._scenes = [Scene(id=5, name="Reading")]
-    lamp._current_scene = 5
-    assert lamp.get_current_scene(True) == 5
-    assert lamp.get_current_scene() == "Reading"
-    assert lamp.current_scene_name == "Reading"
-    lamp._current_scene = 9
-    assert lamp.current_scene_name is None
+async def test_immediate_light_both_packets_in_one_command(lamp, fake):
+    await lamp.set_immediate_light(
+        uplight=Uplight(hue=0, saturation=255, brightness=128),
+        downlight=Downlight(kelvin=2700, brightness=255),
+        duration_ms=0,
+    )
+    # flags 03: uplight packet first, then downlight packet
+    assert fake.written() == [
+        bytes(
+            [160, 1, 2, 3, 0, 0, 255, 0, 0, 128, 10, 140, 255]
+        )
+    ]
     with pytest.raises(ValueError):
-        lamp.get_current_scene()
+        await lamp.set_immediate_light()
+
+
+# --- ping ------------------------------------------------------------------------
+
+
+async def test_ping_returns_api_version(lamp, fake):
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = b"\x00\x02"
+    assert await lamp.ping() == 2
+
+
+async def test_ping_falls_back_to_v1(lamp, fake):
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = b"\x87"
+    assert await lamp.ping() == 1
+    assert fake.written()[-1] == bytes([0xA0, 0x01, 0x00])
+
+
+async def test_ping_detects_security_code(lamp, fake):
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = b"\xfc"
+    with pytest.raises(LukeRobertsForbiddenError):
+        await lamp.ping()
+
+
+async def test_ping_without_answer_is_connection_error(lamp, fake):
+    fake.responder = lambda data: None
+    with (
+        patch.object(module, "RESPONSE_TIMEOUT", 0.01),
+        pytest.raises(LukeRobertsConnectionError),
+    ):
+        await lamp.ping()
 
 
 # --- scene enumeration --------------------------------------------------------
 
 
-def install_scene_responses(client, responses: dict[int, bytes]) -> None:
-    """Answer each Query Scene write with the canned indication for that id."""
-
-    async def deliver(char_specifier, data, response):
-        queried_id = data[3]
-        callback = client.start_notify.call_args.kwargs["callback"]
-        await callback(char_specifier, bytearray(responses[queried_id]))
-
-    client.write_gatt_char.side_effect = deliver
-
-
-async def test_update_scenes(lamp, client):
+async def test_update_scenes(lamp, fake, client):
     # Query Scene response: 00 01 NN <utf-8 name>
-    install_scene_responses(
-        client,
-        {
-            0x00: bytes([0x00, 0x01, 0x03]) + "Off".encode(),
-            0x03: bytes([0x00, 0x01, 0x07]) + "Lesen".encode(),
-            0x07: bytes([0x00, 0x01, 0xFF]) + "Entspannen\x00".encode(),
-        },
+    scene_chain(
+        fake,
+        {0: (3, b"Off"), 3: (7, b"Lesen"), 7: (0xFF, b"Entspannen\x00")},
     )
     await lamp.update_scenes()
     assert lamp.scenes == [
@@ -280,49 +499,93 @@ async def test_update_scenes(lamp, client):
         Scene(id=3, name="Lesen"),
         Scene(id=7, name="Entspannen"),  # trailing NUL stripped
     ]
-    # queries walk the id chain: 0 -> 3 -> 7, then FF terminates
-    assert written_commands(client) == [
+    assert fake.written() == [
         bytes([0xA0, 0x01, 0x01, 0x00]),
         bytes([0xA0, 0x01, 0x01, 0x03]),
         bytes([0xA0, 0x01, 0x01, 0x07]),
     ]
-    # notifications are stopped but the connection is kept for reuse
-    client.stop_notify.assert_awaited_once_with(CHARACTERISTIC_UUID)
     client.disconnect.assert_not_awaited()
 
 
-async def test_update_scenes_twice_does_not_duplicate(lamp, client):
-    install_scene_responses(
-        client, {0x00: bytes([0x00, 0x01, 0xFF]) + "Off".encode()}
-    )
+async def test_update_scenes_twice_does_not_duplicate(lamp, fake):
+    scene_chain(fake, {0: (0xFF, b"Off")})
     await lamp.update_scenes()
     await lamp.update_scenes()
     assert lamp.scenes == [Scene(id=0, name="Off")]
 
 
-async def test_update_scenes_error_status_raises(lamp, client):
-    # status FC = Forbidden (security code set)
-    install_scene_responses(client, {0x00: bytes([0xFC, 0x01, 0x00])})
-    with pytest.raises(RuntimeError, match="0xfc"):
+async def test_update_scenes_error_status_raises(lamp, fake):
+    fake.responses[bytes([0xA0, 0x01, 0x01, 0x00])] = b"\xfc"
+    with pytest.raises(LukeRobertsForbiddenError, match="0xfc"):
         await lamp.update_scenes()
     assert lamp.scenes == []
-    client.stop_notify.assert_awaited_once_with(CHARACTERISTIC_UUID)
+
+
+async def test_update_scenes_invalid_utf8_is_replaced(lamp, fake):
+    scene_chain(fake, {0: (0xFF, b"Caf\xc3")})  # truncated multibyte char
+    await lamp.update_scenes()
+    assert lamp.scenes[0].name == "Caf�"
+
+
+async def test_update_scenes_detects_loop(lamp, fake):
+    scene_chain(fake, {0: (3, b"Off"), 3: (0, b"Loop")})
+    with pytest.raises(LukeRobertsError, match="loop"):
+        await lamp.update_scenes()
 
 
 # --- update() ----------------------------------------------------------------
 
 
-async def test_update_refreshes_scenes_once(lamp, client):
-    install_scene_responses(
-        client, {0x00: bytes([0x00, 0x01, 0xFF]) + "Off".encode()}
-    )
-    client.read_gatt_char.return_value = b"\x00"
+async def test_update_reads_scene_list_once(lamp, fake):
+    scene_chain(fake, {0: (2, b"Off"), 2: (0xFF, b"Hell")})
+    fake.current_scene = 2
+    state = await lamp.update()
+    assert state.is_on
+    assert state.current_scene_name == "Hell"
+    assert state.scenes == (Scene(0, "Off"), Scene(2, "Hell"))
+    queries = len(fake.written())
     await lamp.update()
-    assert lamp.scenes == [Scene(id=0, name="Off")]
-    client.start_notify.assert_awaited_once()
-    await lamp.update()
-    # scene list is not re-read on subsequent updates
-    client.start_notify.assert_awaited_once()
+    assert len(fake.written()) == queries  # scene list not re-read
+    await lamp.update(refresh_scenes=True)
+    assert len(fake.written()) == 2 * queries
+
+
+async def test_update_disconnect_after(lamp, fake, client):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    await lamp.update(disconnect_after=True)
+    await asyncio.sleep(0.01)
+    client.disconnect.assert_awaited_once()
+
+
+async def test_update_current_scene(lamp, fake):
+    fake.current_scene = 0
+    await lamp.update_current_scene()
+    assert not lamp.is_on
+    fake.current_scene = 7
+    await lamp.update_current_scene()
+    assert lamp.is_on
+    assert lamp.current_scene_id == 7
+
+
+async def test_update_current_scene_failure(lamp, client):
+    client.read_gatt_char.side_effect = BleakError("boom")
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.update_current_scene()
+    client.disconnect.assert_awaited_once()
+
+
+def test_get_current_scene_compat(device):
+    lamp = LuvoLamp(device)
+    lamp._scenes = [Scene(id=5, name="Reading")]
+    lamp._current_scene = 5
+    with pytest.warns(DeprecationWarning):
+        assert lamp.get_current_scene(True) == 5
+    with pytest.warns(DeprecationWarning):
+        assert lamp.get_current_scene() == "Reading"
+    lamp._current_scene = 9
+    assert lamp.current_scene_name is None
+    with pytest.raises(ValueError), pytest.warns(DeprecationWarning):
+        lamp.get_current_scene()
 
 
 # --- discovery ----------------------------------------------------------------
@@ -335,37 +598,3 @@ async def test_find_lamp_returns_none_when_not_found():
     ) as finder:
         assert await find_lamp(timeout=5.0) is None
     assert finder.call_args.kwargs["timeout"] == 5.0
-
-
-async def test_idle_disconnect_swallows_transport_errors(lamp, client):
-    await lamp.set_brightness(10)
-    client.disconnect.side_effect = OSError("dbus went away")
-    # must not raise and must not leave an unretrieved task exception
-    await lamp._idle_disconnect()
-    client.disconnect.assert_awaited_once()
-
-
-async def test_set_downlight(lamp, client):
-    await lamp.set_downlight(kelvin=3000, brightness=50)
-    # 02 Immediate Light, downlight packet: A0 01 02 02 DD DD KK KK BB
-    # kelvin 3000 = 0x0BB8, brightness 50% -> 127 = 0x7F, duration 0
-    assert written_commands(client) == [
-        bytes([0xA0, 0x01, 0x02, 0x02, 0x00, 0x00, 0x0B, 0xB8, 0x7F])
-    ]
-
-
-async def test_set_downlight_duration(lamp, client):
-    await lamp.set_downlight(kelvin=2700, brightness=100, duration_ms=1000)
-    assert written_commands(client) == [
-        bytes([0xA0, 0x01, 0x02, 0x02, 0x03, 0xE8, 0x0A, 0x8C, 0xFF])
-    ]
-
-
-async def test_set_downlight_invalid_does_not_connect(lamp):
-    with pytest.raises(ValueError):
-        await lamp.set_downlight(kelvin=5000, brightness=50)
-    with pytest.raises(ValueError):
-        await lamp.set_downlight(kelvin=3000, brightness=101)
-    with pytest.raises(ValueError):
-        await lamp.set_downlight(kelvin=3000, brightness=50, duration_ms=70000)
-    lamp.establish_mock.assert_not_awaited()

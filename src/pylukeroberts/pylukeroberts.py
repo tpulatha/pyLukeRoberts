@@ -1,42 +1,72 @@
+"""Control Luke Roberts lamps over Bluetooth Low Energy."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
+import warnings
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
-from bleak import BleakScanner, BLEDevice, AdvertisementData
+from bleak import BleakScanner
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from .const import (
-    SERVICE_UUID,
-    CHARACTERISTIC_UUID,
-    CURRENTSCENE_UUID,
-    COMMAND_PREFIX,
     API_V1,
     API_V2,
-    OPCODE_QUERY_SCENE,
-    OPCODE_IMMEDIATE_LIGHT,
+    CHARACTERISTIC_UUID,
+    COMMAND_PREFIX,
+    CURRENTSCENE_UUID,
+    IMMEDIATE_LIGHT_DOWNLIGHT,
+    IMMEDIATE_LIGHT_UPLIGHT,
+    MAX_KELVIN,
+    MAX_SCENE_NAME_BYTES,
+    MIN_KELVIN,
+    OPCODE_ADJUST_COLOR_TEMPERATURE,
     OPCODE_BRIGHTNESS,
     OPCODE_COLOR_TEMPERATURE,
-    OPCODE_SELECT_SCENE,
+    OPCODE_IMMEDIATE_LIGHT,
+    OPCODE_NEXT_SCENE_BY_BRIGHTNESS,
+    OPCODE_PING,
+    OPCODE_QUERY_SCENE,
     OPCODE_RELATIVE_BRIGHTNESS,
-    IMMEDIATE_LIGHT_UPLIGHT,
-    IMMEDIATE_LIGHT_DOWNLIGHT,
-    SCENE_OFF,
+    OPCODE_SELECT_SCENE,
     SCENE_DEFAULT,
     SCENE_LIST_END,
+    SCENE_OFF,
+    SERVICE_UUID,
     STATUS_OK,
-    MIN_KELVIN,
-    MAX_KELVIN,
+)
+from .exceptions import (
+    LukeRobertsConnectionError,
+    LukeRobertsError,
+    LukeRobertsInvalidVersionError,
+    error_for_status,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-SCENE_LIST_TIMEOUT = 30.0
-
 # Lamps terminate connections after 8 seconds of inactivity, so disconnect
 # just before they do rather than paying the reconnect cost per command.
 DISCONNECT_DELAY = 6.0
+
+# How long to wait for the indication carrying a command's status code.
+# Queries (scene list, ping) need the payload, so a missing answer is an error.
+# For plain commands the write itself was already acknowledged by the lamp,
+# so a missing status indication is only logged.
+RESPONSE_TIMEOUT = 5.0
+COMMAND_RESPONSE_TIMEOUT = 2.0
+
+# Default ATT MTU 23 leaves 20 bytes of payload per indication.
+_DEFAULT_MTU_PAYLOAD = 20
+_QUERY_SCENE_HEADER = 3
+
+_CONNECTION_ERRORS = (BleakError, OSError, EOFError, asyncio.TimeoutError)
 
 
 @dataclass(frozen=True)
@@ -45,6 +75,59 @@ class Scene:
 
     id: int
     name: str
+
+
+@dataclass(frozen=True)
+class LampState:
+    """Immutable snapshot of what is known about the lamp."""
+
+    is_on: bool
+    current_scene_id: int
+    current_scene_name: str | None
+    scenes: tuple[Scene, ...]
+
+
+@dataclass(frozen=True)
+class Uplight:
+    """Uplight sub-packet of the Immediate Light command (raw wire ranges).
+
+    hue: degrees 0..360, saturation: 0..255, brightness: 0..255.
+    """
+
+    hue: float
+    saturation: int
+    brightness: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.hue <= 360:
+            raise ValueError("Hue value must be between 0 and 360 degrees.")
+        _check_byte("Saturation", self.saturation)
+        _check_byte("Brightness", self.brightness)
+
+    def to_bytes(self) -> bytes:
+        return (
+            bytes([self.saturation])
+            + hue_to_bytes(self.hue)
+            + bytes([self.brightness])
+        )
+
+
+@dataclass(frozen=True)
+class Downlight:
+    """Downlight sub-packet of the Immediate Light command (raw wire ranges).
+
+    kelvin: 2700..4000, brightness: 0..255.
+    """
+
+    kelvin: int
+    brightness: int
+
+    def __post_init__(self) -> None:
+        _check_kelvin(self.kelvin)
+        _check_byte("Brightness", self.brightness)
+
+    def to_bytes(self) -> bytes:
+        return as_bytes(self.kelvin) + bytes([self.brightness])
 
 
 async def find_lamp(timeout: float = 10.0) -> BLEDevice | None:
@@ -83,41 +166,79 @@ def percent_as_byte(value: int) -> bytes:
     return int((value / 100) * 255).to_bytes(length=1, byteorder="big")
 
 
+def _check_byte(label: str, value: int) -> None:
+    if not 0 <= value <= 0xFF:
+        raise ValueError(f"{label} must be between 0 and 255.")
+
+
+def _check_kelvin(kelvin: int) -> None:
+    if not MIN_KELVIN <= kelvin <= MAX_KELVIN:
+        raise ValueError(
+            f"Color temperature must be between {MIN_KELVIN} and {MAX_KELVIN} K."
+        )
+
+
+def _check_duration(duration_ms: int) -> None:
+    if not 0 <= duration_ms <= 0xFFFF:
+        raise ValueError("Duration must be between 0 and 65535 ms.")
+
+
 class LuvoLamp:
     """Control a Luke Roberts Luvo lamp over Bluetooth Low Energy.
 
     Connections are established on demand with bleak-retry-connector and kept
-    open for ``DISCONNECT_DELAY`` seconds after the last command, so bursts of
-    commands reuse one connection. The lamp itself drops idle connections
+    open for ``disconnect_delay`` seconds after the last operation, so bursts
+    of commands reuse one connection. The lamp itself drops idle connections
     after 8 seconds.
+
+    All GATT traffic is serialized: only one command is in flight at a time,
+    and the idle timer is paused while an operation runs. Every command's
+    status indication is checked; error codes raise a subclass of
+    ``LukeRobertsResponseError``. Transport failures raise
+    ``LukeRobertsConnectionError``.
     """
 
     def __init__(
         self,
         lamp: BLEDevice,
         advertisement_data: AdvertisementData | None = None,
+        *,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+        disconnect_delay: float = DISCONNECT_DELAY,
     ) -> None:
-        """Initialize the lamp object"""
+        """Initialize the lamp object.
+
+        ``ble_device_callback`` is called on every (re)connect attempt to get
+        the freshest BLEDevice, e.g. the best Bluetooth proxy path in Home
+        Assistant. It may return None, in which case the last known device is
+        used.
+        """
         self._scenes: list[Scene] = []
         self._current_scene: int = SCENE_OFF
         self._is_on: bool = False
         self._ble_device = lamp
         self._advertisement_data = advertisement_data
+        self._ble_device_callback = ble_device_callback
+        self._disconnect_delay = disconnect_delay
         self._client: BleakClientWithServiceCache | None = None
-        self._connect_lock = asyncio.Lock()
-        self._disconnect_timer: asyncio.TimerHandle | None = None
-        self._disconnect_task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._idle_task: asyncio.Task[None] | None = None
+        self._pending: asyncio.Future[bytes] | None = None
         self._expected_disconnect = False
+        self._warned_missing_status = False
+
+    # --- properties ------------------------------------------------------
 
     @property
     def address(self) -> str:
         """Bluetooth address of the lamp."""
-        return self._ble_device.address
+        return str(self._ble_device.address)
 
     @property
     def name(self) -> str:
         """Name of the lamp, falling back to its address."""
-        return self._ble_device.name or self._ble_device.address
+        return str(self._ble_device.name or self._ble_device.address)
 
     @property
     def is_connected(self) -> bool:
@@ -131,12 +252,12 @@ class LuvoLamp:
 
     @property
     def scenes(self) -> list[Scene]:
-        """Scenes read from the lamp by the last update_scenes() call."""
+        """Scenes read from the lamp by the last scene list refresh."""
         return list(self._scenes)
 
     @property
     def current_scene_id(self) -> int:
-        """Id of the current scene, as of the last update_current_scene()."""
+        """Id of the current scene, as last read or set."""
         return self._current_scene
 
     @property
@@ -147,61 +268,112 @@ class LuvoLamp:
                 return scene.name
         return None
 
+    @property
+    def state(self) -> LampState:
+        """Immutable snapshot of the known lamp state."""
+        return LampState(
+            is_on=self._is_on,
+            current_scene_id=self._current_scene,
+            current_scene_name=self.current_scene_name,
+            scenes=tuple(self._scenes),
+        )
+
     def set_ble_device_and_advertisement_data(
-        self, lamp: BLEDevice, advertisement_data: AdvertisementData
+        self, lamp: BLEDevice, advertisement_data: AdvertisementData | None
     ) -> None:
-        """Set the ble device."""
+        """Update the BLE device, e.g. from a newer advertisement."""
         self._ble_device = lamp
         self._advertisement_data = advertisement_data
+
+    # --- connection handling ---------------------------------------------
 
     async def connect(self) -> None:
         """Connect to the lamp.
 
-        The connection closes automatically after DISCONNECT_DELAY seconds
-        of inactivity.
+        The connection closes automatically after the idle delay.
         """
-        await self._ensure_connected()
+        async with self._operation():
+            await self._connect_locked()
 
-    async def _ensure_connected(self) -> BleakClientWithServiceCache:
+    async def disconnect(self) -> None:
+        """Disconnect from the lamp."""
+        async with self._lock:
+            await self._disconnect_locked()
+
+    async def stop(self) -> None:
+        """Disconnect and cancel all pending background work."""
+        await self.disconnect()
+        if self._idle_task is not None and not self._idle_task.done():
+            self._idle_task.cancel()
+        self._idle_task = None
+
+    @asynccontextmanager
+    async def _operation(
+        self, idle_delay: float | None = None
+    ) -> AsyncIterator[None]:
+        """Serialize GATT access and pause the idle timer while it runs."""
+        async with self._lock:
+            self._cancel_idle_timer()
+            try:
+                yield
+            finally:
+                if self.is_connected:
+                    self._arm_idle_timer(
+                        self._disconnect_delay if idle_delay is None else idle_delay
+                    )
+
+    def _get_ble_device(self) -> BLEDevice:
+        if self._ble_device_callback is not None:
+            device = self._ble_device_callback()
+            if device is not None:
+                self._ble_device = device
+        return self._ble_device
+
+    async def _connect_locked(self) -> BleakClientWithServiceCache:
         """Return an open connection, establishing one if necessary."""
-        async with self._connect_lock:
-            if self._client is not None and self._client.is_connected:
-                self._reset_disconnect_timer()
-                return self._client
-            _LOGGER.debug("Connecting to the lamp [%s]", self.address)
-            self._expected_disconnect = False
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                self._ble_device,
-                self.name,
-                disconnected_callback=self._handle_disconnect,
-            )
-            self._client = client
-            self._reset_disconnect_timer()
-            return client
+        if self._client is not None and self._client.is_connected:
+            return self._client
+        _LOGGER.debug("Connecting to the lamp [%s]", self.address)
+        self._expected_disconnect = False
+        client = await establish_connection(
+            BleakClientWithServiceCache,
+            self._get_ble_device(),
+            self.name,
+            disconnected_callback=self._handle_disconnect,
+            ble_device_callback=self._get_ble_device,
+        )
+        self._client = client
+        try:
+            await client.start_notify(CHARACTERISTIC_UUID, self._on_indication)
+        except BaseException:
+            await self._safe_disconnect_locked()
+            raise
+        return client
 
-    def _reset_disconnect_timer(self) -> None:
-        """Restart the idle-disconnect countdown."""
-        if self._disconnect_timer is not None:
-            self._disconnect_timer.cancel()
-        loop = asyncio.get_running_loop()
-        self._disconnect_timer = loop.call_later(
-            DISCONNECT_DELAY, self._on_idle_timeout
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_timer(self, delay: float) -> None:
+        self._cancel_idle_timer()
+        self._idle_timer = asyncio.get_running_loop().call_later(
+            delay, self._on_idle_timeout
         )
 
     def _on_idle_timeout(self) -> None:
-        self._disconnect_timer = None
-        _LOGGER.debug("Idle timeout, disconnecting the lamp [%s]", self.address)
-        self._disconnect_task = asyncio.create_task(self._idle_disconnect())
+        self._idle_timer = None
+        self._idle_task = asyncio.get_running_loop().create_task(
+            self._idle_disconnect()
+        )
 
     async def _idle_disconnect(self) -> None:
-        """Disconnect after the idle timeout, swallowing transport errors."""
-        try:
-            await self.disconnect()
-        except Exception:
-            _LOGGER.debug(
-                "Error disconnecting idle lamp [%s]", self.address, exc_info=True
-            )
+        """Disconnect after the idle timeout unless an operation re-armed it."""
+        async with self._lock:
+            if self._idle_timer is not None:
+                return
+            _LOGGER.debug("Idle timeout, disconnecting the lamp [%s]", self.address)
+            await self._safe_disconnect_locked()
 
     def _handle_disconnect(self, client: BleakClientWithServiceCache) -> None:
         """Bleak calls this when the connection drops, from either side."""
@@ -209,242 +381,214 @@ class LuvoLamp:
             return
         if not self._expected_disconnect:
             _LOGGER.debug("Lamp [%s] disconnected", self.address)
-        if self._disconnect_timer is not None:
-            self._disconnect_timer.cancel()
-            self._disconnect_timer = None
+        self._cancel_idle_timer()
         self._client = None
+        if self._pending is not None and not self._pending.done():
+            self._pending.set_exception(BleakError("Lamp disconnected"))
 
-    async def disconnect(self) -> None:
-        """Disconnect from the lamp"""
-        async with self._connect_lock:
-            if self._disconnect_timer is not None:
-                self._disconnect_timer.cancel()
-                self._disconnect_timer = None
-            client = self._client
-            self._client = None
-            if client is not None and client.is_connected:
-                self._expected_disconnect = True
-                _LOGGER.debug("Disconnecting the lamp [%s]", self.address)
-                await client.disconnect()
+    async def _disconnect_locked(self) -> None:
+        self._cancel_idle_timer()
+        client = self._client
+        self._client = None
+        if client is not None and client.is_connected:
+            self._expected_disconnect = True
+            _LOGGER.debug("Disconnecting the lamp [%s]", self.address)
+            await client.disconnect()
 
-    async def stop(self) -> None:
-        """Disconnect from the lamp if a connection is open."""
-        await self.disconnect()
+    async def _safe_disconnect_locked(self) -> None:
+        try:
+            await self._disconnect_locked()
+        except Exception:
+            _LOGGER.debug(
+                "Error disconnecting the lamp [%s]", self.address, exc_info=True
+            )
 
-    async def _send_command(self, command: bytes) -> None:
-        """Write a command to the external API endpoint."""
-        client = await self._ensure_connected()
+    # --- GATT exchange ---------------------------------------------------
+
+    def _on_indication(self, _sender: Any, data: bytearray) -> None:
+        if self._pending is not None and not self._pending.done():
+            self._pending.set_result(bytes(data))
+        else:
+            _LOGGER.debug(
+                "Unexpected indication %s from [%s]", data.hex(","), self.address
+            )
+
+    async def _exchange_locked(
+        self, command: bytes, *, require_response: bool
+    ) -> bytes | None:
+        """Write a command and return its response indication.
+
+        Must be called inside ``_operation()``.
+        """
+        try:
+            client = await self._connect_locked()
+            data = await self._write_and_wait(client, command, require_response)
+        except _CONNECTION_ERRORS as err:
+            await self._safe_disconnect_locked()
+            raise LukeRobertsConnectionError(
+                f"Communication with lamp {self.address} failed: {err!r}"
+            ) from err
+        except asyncio.CancelledError:
+            await self._safe_disconnect_locked()
+            raise
+        if data is None:
+            return None
+        if not data:
+            raise LukeRobertsError("Empty response from lamp")
+        if data[0] != STATUS_OK:
+            raise error_for_status(data[0])
+        return data
+
+    async def _write_and_wait(
+        self,
+        client: BleakClientWithServiceCache,
+        command: bytes,
+        require_response: bool,
+    ) -> bytes | None:
+        future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+        self._pending = future
         try:
             _LOGGER.debug("Sending %s to [%s]", command.hex(","), self.address)
             await client.write_gatt_char(
                 char_specifier=CHARACTERISTIC_UUID, data=command, response=True
             )
-        except BaseException:
-            await self.disconnect()
+            timeout = RESPONSE_TIMEOUT if require_response else COMMAND_RESPONSE_TIMEOUT
+            try:
+                data = await asyncio.wait_for(future, timeout)
+            except asyncio.TimeoutError:
+                if require_response:
+                    raise
+                if not self._warned_missing_status:
+                    self._warned_missing_status = True
+                    _LOGGER.warning(
+                        "Lamp [%s] did not send a status indication for %s; "
+                        "assuming success",
+                        self.address,
+                        command.hex(","),
+                    )
+                return None
+        finally:
+            self._pending = None
+        _LOGGER.debug("Response %s from [%s]", data.hex(","), self.address)
+        return data
+
+    async def _read_current_scene_locked(self) -> None:
+        try:
+            client = await self._connect_locked()
+            result = await client.read_gatt_char(CURRENTSCENE_UUID)
+        except _CONNECTION_ERRORS as err:
+            await self._safe_disconnect_locked()
+            raise LukeRobertsConnectionError(
+                f"Reading the current scene from {self.address} failed: {err!r}"
+            ) from err
+        except asyncio.CancelledError:
+            await self._safe_disconnect_locked()
             raise
-        self._reset_disconnect_timer()
+        self._set_current_scene(int.from_bytes(result, byteorder="big", signed=False))
 
-    async def switch_off(self) -> None:
-        """Switch off the lamp"""
-        _LOGGER.debug("Switching off Lamp [%s]", self.address)
-        await self.select_scene(SCENE_OFF)
-
-    async def switch_on(self) -> None:
-        """Switch on the lamp with the default scene"""
-        _LOGGER.debug("Switching on Lamp [%s]", self.address)
-        await self.select_scene(SCENE_DEFAULT)
-
-    async def update(self) -> None:
-        """Refresh lamp state: scene list (first call only) and current scene."""
-        if not self._scenes:
-            await self.update_scenes()
-        await self.update_current_scene()
-
-    async def select_scene(self, scene_id: int) -> None:
-        """Select a scene on the lamp"""
-        if not 0 <= scene_id <= 0xFF:
-            raise ValueError("Scene id must be between 0 and 255.")
-        _LOGGER.debug("Selecting scene %s [%s]", scene_id, self.address)
-        await self._send_command(
-            bytes([COMMAND_PREFIX, API_V2, OPCODE_SELECT_SCENE, scene_id])
-        )
+    def _set_current_scene(self, scene_id: int) -> None:
+        self._current_scene = scene_id
         self._is_on = scene_id != SCENE_OFF
-        if scene_id != SCENE_DEFAULT:
-            self._current_scene = scene_id
 
-    async def set_hue(
-        self, hue: int, saturation: int, brightness: int, duration_ms: int = 0
-    ) -> None:
-        """Set the uplight color as HSB, optionally reverting after duration_ms.
+    async def _command(self, *payload: int) -> None:
+        async with self._operation():
+            await self._exchange_locked(
+                bytes([COMMAND_PREFIX, *payload]), require_response=False
+            )
 
-        The change modifies the current scene and is lost on power-down.
+    # --- queries -----------------------------------------------------------
+
+    async def ping(self) -> int:
+        """Test the connection and return the highest supported API version.
+
+        Raises LukeRobertsForbiddenError if a security code is set.
         """
-        if not 0 <= duration_ms <= 0xFFFF:
-            raise ValueError("Duration must be between 0 and 65535 ms.")
-        duration = as_bytes(duration_ms)
-        hue_b = hue_to_bytes(hue)
-        saturation_b = percent_as_byte(saturation)
-        brightness_b = percent_as_byte(brightness)
-        _LOGGER.debug(
-            "Setting hsb %s-%s-%s on [%s]",
-            hue,
-            saturation,
-            brightness,
-            self.address,
-        )
-        await self._send_command(
-            bytes(
-                [
-                    COMMAND_PREFIX,
-                    API_V1,
-                    OPCODE_IMMEDIATE_LIGHT,
-                    IMMEDIATE_LIGHT_UPLIGHT,
-                    duration[0],
-                    duration[1],
-                    saturation_b[0],
-                    hue_b[0],
-                    hue_b[1],
-                    brightness_b[0],
-                ]
-            )
-        )
+        async with self._operation():
+            try:
+                data = await self._exchange_locked(
+                    bytes([COMMAND_PREFIX, API_V2, OPCODE_PING]),
+                    require_response=True,
+                )
+            except LukeRobertsInvalidVersionError:
+                await self._exchange_locked(
+                    bytes([COMMAND_PREFIX, API_V1, OPCODE_PING]),
+                    require_response=True,
+                )
+                return API_V1
+        assert data is not None
+        return data[1] if len(data) > 1 else API_V2
 
-    async def set_downlight(
-        self, kelvin: int, brightness: int, duration_ms: int = 0
-    ) -> None:
-        """Set the downlight color temperature and brightness independently.
+    async def update(
+        self, *, refresh_scenes: bool = False, disconnect_after: bool = False
+    ) -> LampState:
+        """Refresh the current scene, and the scene list if needed.
 
-        Unlike set_brightness(), which dims the whole scene, this only affects
-        the downlight. The change modifies the current scene and is lost on
-        power-down, optionally reverting after duration_ms.
+        The scene list is read on the first call or when ``refresh_scenes`` is
+        set. With ``disconnect_after`` the connection is closed right away
+        instead of being held for further commands; use this for polling so
+        the lamp stays available to the Luke Roberts app.
         """
-        if not MIN_KELVIN <= kelvin <= MAX_KELVIN:
-            raise ValueError(
-                f"Color temperature must be between {MIN_KELVIN} and {MAX_KELVIN} K."
-            )
-        if not 0 <= duration_ms <= 0xFFFF:
-            raise ValueError("Duration must be between 0 and 65535 ms.")
-        duration = as_bytes(duration_ms)
-        kelvin_b = as_bytes(kelvin)
-        brightness_b = percent_as_byte(brightness)
-        _LOGGER.debug(
-            "Setting downlight %sK at %s%% on [%s]",
-            kelvin,
-            brightness,
-            self.address,
-        )
-        await self._send_command(
-            bytes(
-                [
-                    COMMAND_PREFIX,
-                    API_V1,
-                    OPCODE_IMMEDIATE_LIGHT,
-                    IMMEDIATE_LIGHT_DOWNLIGHT,
-                    duration[0],
-                    duration[1],
-                    kelvin_b[0],
-                    kelvin_b[1],
-                    brightness_b[0],
-                ]
-            )
-        )
-
-    async def set_color_temperature(self, kelvin: int) -> None:
-        """Set the downlight color temperature of the current scene in Kelvin."""
-        if not MIN_KELVIN <= kelvin <= MAX_KELVIN:
-            raise ValueError(
-                f"Color temperature must be between {MIN_KELVIN} and {MAX_KELVIN} K."
-            )
-        kelvin_b = as_bytes(kelvin)
-        _LOGGER.debug("Setting color temperature %sK on [%s]", kelvin, self.address)
-        await self._send_command(
-            bytes(
-                [
-                    COMMAND_PREFIX,
-                    API_V1,
-                    OPCODE_COLOR_TEMPERATURE,
-                    kelvin_b[0],
-                    kelvin_b[1],
-                ]
-            )
-        )
+        async with self._operation(idle_delay=0 if disconnect_after else None):
+            if refresh_scenes or not self._scenes:
+                await self._query_scenes_locked()
+            await self._read_current_scene_locked()
+        return self.state
 
     async def update_scenes(self) -> None:
-        """Read the list of configured scenes from the lamp.
+        """Read the list of configured scenes from the lamp."""
+        async with self._operation():
+            await self._query_scenes_locked()
 
-        Replaces the cached scene list available via the ``scenes`` property.
-        """
+    async def _query_scenes_locked(self) -> None:
         scenes: list[Scene] = []
-        done = asyncio.Event()
         queried_id = SCENE_OFF
-        error: int | None = None
-
-        client = await self._ensure_connected()
-
-        async def _on_scene_response(char: str, data: bytearray) -> None:
-            nonlocal queried_id, error
-            status = data[0]
-            if status != STATUS_OK:
-                error = status
-                done.set()
-                return
+        _LOGGER.debug("Read scenes from Lamp [%s]", self.address)
+        while True:
+            data = await self._exchange_locked(
+                bytes([COMMAND_PREFIX, API_V1, OPCODE_QUERY_SCENE, queried_id]),
+                require_response=True,
+            )
+            assert data is not None
+            if len(data) < _QUERY_SCENE_HEADER:
+                raise LukeRobertsError(f"Malformed scene response {data.hex(',')}")
             next_id = data[2]
-            name = bytes(data[3:]).decode("utf-8").rstrip("\x00")
+            raw_name = data[_QUERY_SCENE_HEADER:]
+            name = raw_name.decode("utf-8", errors="replace").rstrip("\x00")
+            if (
+                len(data) == _DEFAULT_MTU_PAYLOAD
+                and len(raw_name) < MAX_SCENE_NAME_BYTES
+            ):
+                _LOGGER.debug(
+                    "Scene name %r may be truncated by the default MTU", name
+                )
             scenes.append(Scene(id=queried_id, name=name))
             _LOGGER.debug(
                 "Scene id %s name %s (next id 0x%02x)", queried_id, name, next_id
             )
             if next_id == SCENE_LIST_END:
-                done.set()
-                return
+                break
+            if any(scene.id == next_id for scene in scenes):
+                raise LukeRobertsError("Scene list from lamp contains a loop")
             queried_id = next_id
-            await client.write_gatt_char(
-                char_specifier=CHARACTERISTIC_UUID,
-                data=bytes([COMMAND_PREFIX, API_V1, OPCODE_QUERY_SCENE, next_id]),
-                response=True,
-            )
-
-        try:
-            _LOGGER.debug("Read scenes from Lamp [%s]", self.address)
-            await client.start_notify(
-                char_specifier=CHARACTERISTIC_UUID, callback=_on_scene_response
-            )
-            await client.write_gatt_char(
-                char_specifier=CHARACTERISTIC_UUID,
-                data=bytes([COMMAND_PREFIX, API_V1, OPCODE_QUERY_SCENE, queried_id]),
-                response=True,
-            )
-            await asyncio.wait_for(done.wait(), timeout=SCENE_LIST_TIMEOUT)
-            await client.stop_notify(CHARACTERISTIC_UUID)
-        except BaseException:
-            await self.disconnect()
-            raise
-        self._reset_disconnect_timer()
-        if error is not None:
-            raise RuntimeError(
-                f"Scene query rejected by lamp with status 0x{error:02x}"
-            )
         self._scenes = scenes
 
     async def update_current_scene(self) -> None:
-        """Read the current set scene from the lamp"""
-        client = await self._ensure_connected()
+        """Read the current scene from the lamp."""
         _LOGGER.debug("Read current scene from Lamp [%s]", self.address)
-        try:
-            result = await client.read_gatt_char(CURRENTSCENE_UUID)
-        except BaseException:
-            await self.disconnect()
-            raise
-        self._reset_disconnect_timer()
-        self._current_scene = int.from_bytes(result, byteorder="big", signed=False)
-        self._is_on = self._current_scene != SCENE_OFF
+        async with self._operation():
+            await self._read_current_scene_locked()
 
     def get_current_scene(self, getid: bool = False) -> int | str:
         """Get the current scene id or name.
 
-        Deprecated: use the ``current_scene_id`` and ``current_scene_name``
-        properties instead.
+        Deprecated: use ``current_scene_id`` and ``current_scene_name``.
         """
+        warnings.warn(
+            "get_current_scene() is deprecated, use current_scene_id or "
+            "current_scene_name",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if getid:
             return self._current_scene
         name = self.current_scene_name
@@ -454,14 +598,117 @@ class LuvoLamp:
             )
         return name
 
+    # --- scenes ------------------------------------------------------------
+
+    async def switch_off(self) -> None:
+        """Switch off the lamp."""
+        _LOGGER.debug("Switching off Lamp [%s]", self.address)
+        await self.select_scene(SCENE_OFF)
+
+    async def switch_on(self) -> None:
+        """Switch on the lamp with the default scene."""
+        _LOGGER.debug("Switching on Lamp [%s]", self.address)
+        await self.select_scene(SCENE_DEFAULT)
+
+    async def select_scene(self, scene_id: int) -> None:
+        """Select a scene; 0xFF selects the power-on default scene."""
+        if not 0 <= scene_id <= 0xFF:
+            raise ValueError("Scene id must be between 0 and 255.")
+        _LOGGER.debug("Selecting scene %s [%s]", scene_id, self.address)
+        async with self._operation():
+            await self._exchange_locked(
+                bytes([COMMAND_PREFIX, API_V2, OPCODE_SELECT_SCENE, scene_id]),
+                require_response=False,
+            )
+            if scene_id == SCENE_DEFAULT:
+                # The default scene id is only known to the lamp.
+                await self._read_current_scene_locked()
+            else:
+                self._set_current_scene(scene_id)
+
+    async def next_scene_by_brightness(self, direction: int) -> None:
+        """Select the next brighter (1) or less bright (-1) scene."""
+        if direction not in (-1, 1):
+            raise ValueError("Direction must be -1 or 1.")
+        async with self._operation():
+            await self._exchange_locked(
+                bytes([COMMAND_PREFIX, API_V2, OPCODE_NEXT_SCENE_BY_BRIGHTNESS])
+                + direction.to_bytes(1, byteorder="big", signed=True),
+                require_response=False,
+            )
+            await self._read_current_scene_locked()
+
+    # --- light adjustments ---------------------------------------------------
+
+    async def set_immediate_light(
+        self,
+        uplight: Uplight | None = None,
+        downlight: Downlight | None = None,
+        duration_ms: int = 0,
+    ) -> None:
+        """Modify uplight and/or downlight of the current scene in one command.
+
+        Changes are lost on power-down; with ``duration_ms`` > 0 the scene
+        reverts after that time.
+        """
+        if uplight is None and downlight is None:
+            raise ValueError("At least one of uplight and downlight is required.")
+        _check_duration(duration_ms)
+        flags = 0
+        payload = b""
+        if uplight is not None:
+            flags |= IMMEDIATE_LIGHT_UPLIGHT
+            payload += uplight.to_bytes()
+        if downlight is not None:
+            flags |= IMMEDIATE_LIGHT_DOWNLIGHT
+            payload += downlight.to_bytes()
+        _LOGGER.debug(
+            "Immediate light up=%s down=%s on [%s]", uplight, downlight, self.address
+        )
+        await self._command(
+            API_V1, OPCODE_IMMEDIATE_LIGHT, flags, *as_bytes(duration_ms), *payload
+        )
+
+    async def set_hue(
+        self, hue: float, saturation: int, brightness: int, duration_ms: int = 0
+    ) -> None:
+        """Set the uplight color as HSB in percent, optionally reverting."""
+        uplight = Uplight(
+            hue=hue,
+            saturation=percent_as_byte(saturation)[0],
+            brightness=percent_as_byte(brightness)[0],
+        )
+        await self.set_immediate_light(uplight=uplight, duration_ms=duration_ms)
+
+    async def set_downlight(
+        self, kelvin: int, brightness: int, duration_ms: int = 0
+    ) -> None:
+        """Set downlight color temperature and brightness (percent)."""
+        downlight = Downlight(kelvin=kelvin, brightness=percent_as_byte(brightness)[0])
+        await self.set_immediate_light(downlight=downlight, duration_ms=duration_ms)
+
+    async def set_color_temperature(self, kelvin: int) -> None:
+        """Set the downlight color temperature of the current scene in Kelvin."""
+        _check_kelvin(kelvin)
+        _LOGGER.debug("Setting color temperature %sK on [%s]", kelvin, self.address)
+        await self._command(API_V1, OPCODE_COLOR_TEMPERATURE, *as_bytes(kelvin))
+
+    async def adjust_color_temperature(self, delta_kelvin: int) -> None:
+        """Shift the downlight color temperature; the lamp clamps the result."""
+        if not -0x8000 <= delta_kelvin <= 0x7FFF:
+            raise ValueError("Kelvin increment must fit a signed 16-bit integer.")
+        await self._command(
+            API_V2,
+            OPCODE_ADJUST_COLOR_TEMPERATURE,
+            *delta_kelvin.to_bytes(2, byteorder="big", signed=True),
+        )
+
     async def set_brightness(self, brightness: int) -> None:
         """Set the brightness of the current scene in percent (0-100)."""
         if not 0 <= brightness <= 100:
             raise ValueError("Percentage value must be between 0 and 100.")
         _LOGGER.debug("Setting brightness %s%% on [%s]", brightness, self.address)
-        await self._send_command(
-            bytes([COMMAND_PREFIX, API_V1, OPCODE_BRIGHTNESS, brightness])
-        )
+        await self._command(API_V1, OPCODE_BRIGHTNESS, brightness)
 
     async def set_relative_brightness(self, brightness: int) -> None:
         """Adjust the brightness of the current scene by a relative percentage.
@@ -473,11 +720,17 @@ class LuvoLamp:
         _LOGGER.debug(
             "Adjusting brightness by %s%% on [%s]", brightness, self.address
         )
-        await self._send_command(
-            bytes([COMMAND_PREFIX, API_V2, OPCODE_RELATIVE_BRIGHTNESS])
-            + brightness.to_bytes(length=1, byteorder="big", signed=True)
+        await self._command(
+            API_V2,
+            OPCODE_RELATIVE_BRIGHTNESS,
+            *brightness.to_bytes(length=1, byteorder="big", signed=True),
         )
 
 
-# Backwards-compatible alias for the pre-0.5.0 class name.
-LUVOLAMP = LuvoLamp
+def __getattr__(name: str) -> Any:
+    if name == "LUVOLAMP":
+        warnings.warn(
+            "LUVOLAMP is deprecated, use LuvoLamp", DeprecationWarning, stacklevel=2
+        )
+        return LuvoLamp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

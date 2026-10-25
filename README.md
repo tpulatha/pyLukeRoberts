@@ -21,7 +21,23 @@ This library enables control of Luke Roberts Luvo lamps via Bluetooth Low Energy
 * Change scene
 * Change Color for Uplight
 * Change Brightness (absolute and relative)
-* Change Color Temperature for Downlight
+* Change Color Temperature for Downlight (absolute and relative)
+* Step to the next brighter / dimmer scene
+* Immediate Light: uplight color and downlight white in one command
+* Ping with API version and security-code detection
+* Status codes of every command checked and raised as typed exceptions
+
+## Error handling
+
+All errors derive from `LukeRobertsError`:
+
+| Exception | Meaning |
+|---|---|
+| `LukeRobertsConnectionError` | Lamp not reachable, BLE operation failed or timed out |
+| `LukeRobertsForbiddenError` | Status FC: a security code is set in the Luke Roberts app |
+| `LukeRobertsInvalidIdError` | Status 84: unknown scene id |
+| `LukeRobertsInvalidParametersError` | Status 81 |
+| `LukeRobertsResponseError` | Any other non-success status (`.status` holds the code) |
 
 
 ## Installation

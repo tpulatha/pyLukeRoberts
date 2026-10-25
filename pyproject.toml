@@ -1,6 +1,6 @@
 [project]
 name = "pylukeroberts"
-version = "0.7.0"
+version = "0.8.0"
 description = "A library to control Luke Roberts lamps via Bluetooth Low Energy"
 authors = [
     {name = "Timur Pulathaneli", email = "timur@koeln.de"}
@@ -20,8 +20,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.10,<4.0"
 dependencies = [
     "bleak>=2.1.1",
     "bleak-retry-connector>=4.6.0"
@@ -31,14 +32,29 @@ dependencies = [
 Homepage = "https://github.com/tpulatha/pylukeroberts"
 Repository = "https://github.com/tpulatha/pylukeroberts"
 Issues = "https://github.com/tpulatha/pylukeroberts/issues"
+Changelog = "https://github.com/tpulatha/pylukeroberts/blob/main/CHANGELOG.md"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3"
 pytest-asyncio = "^0.25"
+ruff = ">=0.6"
+mypy = ">=1.11"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["src/pylukeroberts"]
 
 [build-system]
 requires = ["poetry-core"]

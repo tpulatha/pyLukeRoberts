@@ -33,8 +33,20 @@ SCENE_OFF = 0x00      # scene 0 is the Off scene
 SCENE_DEFAULT = 0xFF  # selects the power-on default scene
 SCENE_LIST_END = 0xFF # "next scene id" terminator in Query Scene responses
 
+# Query Scene response version (byte 1 of a successful response)
+QUERY_SCENE_RESPONSE_V1 = 0x01
+
+# Maximum scene name length in bytes
+MAX_SCENE_NAME_BYTES = 20
+
 # Response status codes (byte 0 of an indication)
 STATUS_OK = 0x00
+STATUS_INVALID_PARAMETERS = 0x81
+STATUS_INVALID_ID = 0x84
+STATUS_INVALID_VERSION = 0x87
+STATUS_FILTERED_DUPLICATE = 0x88
+STATUS_BAD_COMMAND = 0xBC
+STATUS_FORBIDDEN = 0xFC
 
 # Downlight color temperature limits in Kelvin
 MIN_KELVIN = 2700

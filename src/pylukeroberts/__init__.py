@@ -1,3 +1,48 @@
-from .pylukeroberts import LUVOLAMP, LuvoLamp, Scene, find_lamp
+"""Control Luke Roberts lamps over Bluetooth Low Energy."""
 
-__all__ = ["LUVOLAMP", "LuvoLamp", "Scene", "find_lamp"]
+from __future__ import annotations
+
+import warnings
+from typing import Any
+
+from .exceptions import (
+    LukeRobertsBadCommandError,
+    LukeRobertsConnectionError,
+    LukeRobertsDuplicateError,
+    LukeRobertsError,
+    LukeRobertsForbiddenError,
+    LukeRobertsInvalidIdError,
+    LukeRobertsInvalidParametersError,
+    LukeRobertsInvalidVersionError,
+    LukeRobertsResponseError,
+)
+from .pylukeroberts import Downlight, LampState, LuvoLamp, Scene, Uplight, find_lamp
+
+__version__ = "0.8.0"
+
+__all__ = [
+    "Downlight",
+    "LampState",
+    "LukeRobertsBadCommandError",
+    "LukeRobertsConnectionError",
+    "LukeRobertsDuplicateError",
+    "LukeRobertsError",
+    "LukeRobertsForbiddenError",
+    "LukeRobertsInvalidIdError",
+    "LukeRobertsInvalidParametersError",
+    "LukeRobertsInvalidVersionError",
+    "LukeRobertsResponseError",
+    "LuvoLamp",
+    "Scene",
+    "Uplight",
+    "find_lamp",
+]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LUVOLAMP":
+        warnings.warn(
+            "LUVOLAMP is deprecated, use LuvoLamp", DeprecationWarning, stacklevel=2
+        )
+        return LuvoLamp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
