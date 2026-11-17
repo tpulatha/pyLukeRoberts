@@ -28,14 +28,16 @@ CHANGELOG.md         per-release notes; add an entry for every user-visible chan
 ## Commands
 
 ```bash
-poetry install                    # once; the dev group brings pytest, ruff, mypy
-poetry run pytest -q              # 49 tests, under a second, no Bluetooth needed
-poetry run ruff check src tests   # CI lints src and tests only, not examples
-poetry run mypy                   # strict, src/pylukeroberts only
+poetry install                                       # once; the dev group brings pytest, pytest-cov, ruff, mypy
+poetry run pytest -q                                 # under a second, no Bluetooth needed
+poetry run pytest -q --cov=pylukeroberts --cov-report=term-missing   # what CI runs
+poetry run ruff check src tests examples
+poetry run ruff format --check src tests examples
+poetry run mypy                                      # strict, src/pylukeroberts only
 poetry build
 ```
 
-CI (`.github/workflows/ci.yml`) runs ruff and mypy on Python 3.14 and pytest on 3.10, 3.12 and 3.14.
+CI (`.github/workflows/ci.yml`) runs `ruff check`, `ruff format --check` (on src, tests and examples) and mypy on Python 3.14, and pytest with coverage on 3.10, 3.12 and 3.14.
 The code must stay compatible with Python 3.10, so no `type` statements, no `asyncio.timeout`, and `asyncio.TimeoutError` instead of the builtin.
 
 ## Architecture of `LuvoLamp`
@@ -116,8 +118,10 @@ New commands need a test asserting the exact bytes from PROTOCOL.md, plus one sh
 
 ## Releasing
 
-The version lives in two places that must match: `pyproject.toml` and `__version__` in `src/pylukeroberts/__init__.py`.
-Add a CHANGELOG section, commit, tag `vX.Y.Z`, then `poetry build` and `poetry publish`; there is no publish workflow.
+The version lives only in `pyproject.toml`; `__version__` reads it from the installed package metadata.
+After changing the version locally, run `poetry install` so the metadata (and `__version__`) follows.
+Add a CHANGELOG section, commit, and push a tag `vX.Y.Z`.
+The tag triggers `.github/workflows/publish.yml`, which builds and publishes to PyPI via trusted publishing, and refuses to publish if the tag and the version in `pyproject.toml` differ.
 Afterwards bump the pin in the HA repo (`manifest.json` and `requirements_test.txt`).
 
 ## Contract with the HA integration

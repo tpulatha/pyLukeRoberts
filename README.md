@@ -92,7 +92,8 @@ Arguments out of range raise `ValueError` before anything is sent.
 ```bash
 poetry install
 poetry run pytest -q
-poetry run ruff check src tests
+poetry run ruff check src tests examples
+poetry run ruff format --check src tests examples
 poetry run mypy
 ```
 
