@@ -326,6 +326,12 @@ class LuvoLamp:
             self._idle_task.cancel()
         self._idle_task = None
 
+    async def __aenter__(self) -> LuvoLamp:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.stop()
+
     @asynccontextmanager
     async def _operation(self, idle_delay: float | None = None) -> AsyncIterator[None]:
         """Serialize GATT access and pause the idle timer while it runs."""

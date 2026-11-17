@@ -226,6 +226,14 @@ async def test_stop_disconnects_and_cancels_timer(lamp, client):
     assert not lamp.is_connected
 
 
+async def test_context_manager_stops_lamp(establish, device, client):
+    async with LuvoLamp(device) as lamp:
+        await lamp.set_brightness(10)
+        assert lamp.is_connected
+    client.disconnect.assert_awaited_once()
+    assert not lamp.is_connected
+
+
 async def test_reconnects_after_external_disconnect(lamp, client):
     await lamp.set_brightness(10)
     lamp._handle_disconnect(client)  # lamp dropped the link (8 s timeout)

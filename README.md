@@ -38,19 +38,17 @@ async def main():
     if device is None:
         print("No Luke Roberts lamp found")
         return
-    lamp = LuvoLamp(device)
+    async with LuvoLamp(device) as lamp:
+        state = await lamp.update()
+        print(f"{state.current_scene_name} (id {state.current_scene_id})")
+        for scene in state.scenes:
+            print(scene.id, scene.name)
 
-    state = await lamp.update()
-    print(f"{state.current_scene_name} (id {state.current_scene_id})")
-    for scene in state.scenes:
-        print(scene.id, scene.name)
-
-    await lamp.select_scene(12)
-    await lamp.set_brightness(50)                              # percent
-    await lamp.set_color_temperature(3000)                     # Kelvin, 2700-4000
-    await lamp.set_hue(hue=139, saturation=100, brightness=4)  # degrees, percent, percent
-    await lamp.switch_off()
-    await lamp.stop()
+        await lamp.select_scene(12)
+        await lamp.set_brightness(50)                              # percent
+        await lamp.set_color_temperature(3000)                     # Kelvin, 2700-4000
+        await lamp.set_hue(hue=139, saturation=100, brightness=4)  # degrees, percent, percent
+        await lamp.switch_off()
 
 
 if __name__ == "__main__":
