@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from .exceptions import (
@@ -27,7 +28,10 @@ from .pylukeroberts import (
     find_lamp,
 )
 
-__version__ = "0.8.0"
+try:
+    __version__ = version("pylukeroberts")
+except PackageNotFoundError:  # running from a source tree that is not installed
+    __version__ = "0.0.0"
 
 __all__ = [
     "Downlight",

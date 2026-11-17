@@ -169,6 +169,12 @@ def test_as_bytes_is_big_endian():
     assert as_bytes(0x62D7) == b"\x62\xd7"
 
 
+def test_version_comes_from_package_metadata():
+    from importlib.metadata import version
+
+    assert pylukeroberts.__version__ == version("pylukeroberts")
+
+
 def test_luvolamp_alias_is_deprecated():
     with pytest.warns(DeprecationWarning):
         assert pylukeroberts.LUVOLAMP is LuvoLamp
