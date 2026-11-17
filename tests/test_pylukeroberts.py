@@ -249,6 +249,23 @@ async def test_connect_failure_raises_connection_error(lamp):
         await lamp.set_brightness(10)
 
 
+async def test_connect_maps_transport_errors(lamp):
+    lamp.establish_mock.side_effect = BleakError("nope")
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.connect()
+
+
+async def test_disconnect_and_stop_swallow_transport_errors(lamp, client):
+    await lamp.set_brightness(10)
+    client.disconnect.side_effect = BleakError("gone")
+    await lamp.disconnect()
+    assert not lamp.is_connected
+    await lamp.set_brightness(20)
+    assert lamp.is_connected
+    client.disconnect.side_effect = BleakError("gone")
+    await lamp.stop()
+
+
 async def test_disconnect_while_waiting_for_response(lamp, fake, client):
     fake.responses[bytes([0xA0, 0x02, 0x00])] = None  # never answers
 

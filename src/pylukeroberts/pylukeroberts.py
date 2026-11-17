@@ -291,12 +291,18 @@ class LuvoLamp:
         The connection closes automatically after the idle delay.
         """
         async with self._operation():
-            await self._connect_locked()
+            try:
+                await self._connect_locked()
+            except _CONNECTION_ERRORS as err:
+                await self._safe_disconnect_locked()
+                raise LukeRobertsConnectionError(
+                    f"Connecting to lamp {self.address} failed: {err!r}"
+                ) from err
 
     async def disconnect(self) -> None:
-        """Disconnect from the lamp."""
+        """Disconnect from the lamp. Transport errors are logged, not raised."""
         async with self._lock:
-            await self._disconnect_locked()
+            await self._safe_disconnect_locked()
 
     async def stop(self) -> None:
         """Disconnect and cancel all pending background work."""
