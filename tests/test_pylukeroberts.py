@@ -540,6 +540,16 @@ async def test_update_scenes_invalid_utf8_is_replaced(lamp, fake):
     assert lamp.scenes[0].name == "Caf�"
 
 
+async def test_late_status_is_not_taken_as_scene_response(lamp, fake, monkeypatch):
+    monkeypatch.setattr(module, "COMMAND_RESPONSE_TIMEOUT", 0.05)
+    fake.latency = 0.08  # the status arrives after the command gave up waiting
+    await lamp.set_brightness(10)
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.latency = 0.2  # the stale status arrives before the real scene answer
+    await lamp.update_scenes()
+    assert lamp.scenes == [Scene(id=0, name="Off")]
+
+
 async def test_update_scenes_detects_loop(lamp, fake):
     scene_chain(fake, {0: (3, b"Off"), 3: (0, b"Loop")})
     with pytest.raises(LukeRobertsError, match="loop"):

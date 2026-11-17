@@ -226,6 +226,7 @@ class LuvoLamp:
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._pending: asyncio.Future[bytes] | None = None
+        self._pending_min_length = 1
         self._expected_disconnect = False
         self._warned_missing_status = False
 
@@ -414,15 +415,23 @@ class LuvoLamp:
     # --- GATT exchange ---------------------------------------------------
 
     def _on_indication(self, _sender: Any, data: bytearray) -> None:
-        if self._pending is not None and not self._pending.done():
-            self._pending.set_result(bytes(data))
-        else:
+        pending = self._pending
+        if pending is None or pending.done():
             _LOGGER.debug(
                 "Unexpected indication %s from [%s]", data.hex(","), self.address
             )
+            return
+        if data and data[0] == STATUS_OK and len(data) < self._pending_min_length:
+            # A success status too short to be the awaited answer: the late
+            # status of an earlier command. Keep waiting for the real answer.
+            _LOGGER.debug(
+                "Ignoring stale status %s from [%s]", data.hex(","), self.address
+            )
+            return
+        pending.set_result(bytes(data))
 
     async def _exchange_locked(
-        self, command: bytes, *, require_response: bool
+        self, command: bytes, *, require_response: bool, min_length: int = 1
     ) -> bytes | None:
         """Write a command and return its response indication.
 
@@ -430,7 +439,9 @@ class LuvoLamp:
         """
         try:
             client = await self._connect_locked()
-            data = await self._write_and_wait(client, command, require_response)
+            data = await self._write_and_wait(
+                client, command, require_response, min_length=min_length
+            )
         except _CONNECTION_ERRORS as err:
             await self._safe_disconnect_locked()
             raise LukeRobertsConnectionError(
@@ -452,9 +463,12 @@ class LuvoLamp:
         client: BleakClientWithServiceCache,
         command: bytes,
         require_response: bool,
+        *,
+        min_length: int = 1,
     ) -> bytes | None:
         future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
         self._pending = future
+        self._pending_min_length = min_length
         try:
             _LOGGER.debug("Sending %s to [%s]", command.hex(","), self.address)
             await asyncio.wait_for(
@@ -480,6 +494,7 @@ class LuvoLamp:
                 return None
         finally:
             self._pending = None
+            self._pending_min_length = 1
         _LOGGER.debug("Response %s from [%s]", data.hex(","), self.address)
         return data
 
@@ -560,6 +575,7 @@ class LuvoLamp:
             data = await self._exchange_locked(
                 bytes([COMMAND_PREFIX, API_V1, OPCODE_QUERY_SCENE, queried_id]),
                 require_response=True,
+                min_length=_QUERY_SCENE_HEADER,
             )
             assert data is not None
             if len(data) < _QUERY_SCENE_HEADER:
