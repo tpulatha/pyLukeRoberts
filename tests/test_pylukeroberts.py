@@ -446,11 +446,7 @@ async def test_immediate_light_both_packets_in_one_command(lamp, fake):
         duration_ms=0,
     )
     # flags 03: uplight packet first, then downlight packet
-    assert fake.written() == [
-        bytes(
-            [160, 1, 2, 3, 0, 0, 255, 0, 0, 128, 10, 140, 255]
-        )
-    ]
+    assert fake.written() == [bytes([160, 1, 2, 3, 0, 0, 255, 0, 0, 128, 10, 140, 255])]
     with pytest.raises(ValueError):
         await lamp.set_immediate_light()
 

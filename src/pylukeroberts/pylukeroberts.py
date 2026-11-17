@@ -106,9 +106,7 @@ class Uplight:
 
     def to_bytes(self) -> bytes:
         return (
-            bytes([self.saturation])
-            + hue_to_bytes(self.hue)
-            + bytes([self.brightness])
+            bytes([self.saturation]) + hue_to_bytes(self.hue) + bytes([self.brightness])
         )
 
 
@@ -308,9 +306,7 @@ class LuvoLamp:
         self._idle_task = None
 
     @asynccontextmanager
-    async def _operation(
-        self, idle_delay: float | None = None
-    ) -> AsyncIterator[None]:
+    async def _operation(self, idle_delay: float | None = None) -> AsyncIterator[None]:
         """Serialize GATT access and pause the idle timer while it runs."""
         async with self._lock:
             self._cancel_idle_timer()
@@ -558,9 +554,7 @@ class LuvoLamp:
                 len(data) == _DEFAULT_MTU_PAYLOAD
                 and len(raw_name) < MAX_SCENE_NAME_BYTES
             ):
-                _LOGGER.debug(
-                    "Scene name %r may be truncated by the default MTU", name
-                )
+                _LOGGER.debug("Scene name %r may be truncated by the default MTU", name)
             scenes.append(Scene(id=queried_id, name=name))
             _LOGGER.debug(
                 "Scene id %s name %s (next id 0x%02x)", queried_id, name, next_id
@@ -593,9 +587,7 @@ class LuvoLamp:
             return self._current_scene
         name = self.current_scene_name
         if name is None:
-            raise ValueError(
-                f"Scene ID {self._current_scene} not found in scene list."
-            )
+            raise ValueError(f"Scene ID {self._current_scene} not found in scene list.")
         return name
 
     # --- scenes ------------------------------------------------------------
@@ -717,9 +709,7 @@ class LuvoLamp:
         """
         if not -100 <= brightness <= 100:
             raise ValueError("Percentage value must be between -100 and 100.")
-        _LOGGER.debug(
-            "Adjusting brightness by %s%% on [%s]", brightness, self.address
-        )
+        _LOGGER.debug("Adjusting brightness by %s%% on [%s]", brightness, self.address)
         await self._command(
             API_V2,
             OPCODE_RELATIVE_BRIGHTNESS,

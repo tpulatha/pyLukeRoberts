@@ -1,5 +1,6 @@
-from pylukeroberts import LuvoLamp, find_lamp
 import asyncio
+
+from pylukeroberts import LuvoLamp, find_lamp
 
 
 async def main():
