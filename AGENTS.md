@@ -84,7 +84,9 @@ Everything raised to callers derives from `LukeRobertsError`:
 | `set_relative_brightness(p)` | percent -100..100 | signed byte, two's complement |
 | `set_hue(h, s, b)` | degrees 0..360, percent, percent | hue scaled to 0..65535, s and b scaled to 0..255 |
 | `set_downlight(k, b)` | Kelvin, percent | Kelvin as uint16, b scaled to 0..255 |
+| `set_uplight_white(k, b)` | Kelvin 2700..4000, percent | saturation `00`, Kelvin as uint16 in the hue field, b scaled to 0..255 |
 | `Uplight(h, s, b)`, `Downlight(k, b)` | degrees or Kelvin, **raw 0..255** | as given |
+| `Uplight.white(k, b)` | Kelvin 2700..4000, **raw 0..255** | saturation `00`, Kelvin as uint16, b as given |
 | `set_color_temperature(k)` | Kelvin 2700..4000 | uint16 |
 | `adjust_color_temperature(d)` | Kelvin delta | int16 |
 
@@ -122,17 +124,16 @@ Afterwards bump the pin in the HA repo (`manifest.json` and `requirements_test.t
 
 The integration imports these names, so renaming or changing them is a breaking change that needs a coordinated release:
 
-- Classes: `LuvoLamp`, `LampState`, `Scene`, `Uplight`, `Downlight`, `LukeRobertsError`, `LukeRobertsForbiddenError`, `LukeRobertsConnectionError`.
+- Classes: `LuvoLamp`, `LampState`, `LampInfo`, `Scene`, `Uplight` (including `Uplight.white()`), `Downlight`, `LukeRobertsError`, `LukeRobertsForbiddenError`, `LukeRobertsConnectionError`.
 - Constants from `pylukeroberts.const`: `SERVICE_UUID`, `MIN_KELVIN`, `MAX_KELVIN`, `SCENE_OFF`.
-- `LuvoLamp` members: the `ble_device_callback` constructor argument, `address`, `name`, `is_on`, `is_connected`, `state`, `ping()`, `stop()`, `update_scenes()`, `update(refresh_scenes=, disconnect_after=)`, `select_scene()`, `switch_on()`, `switch_off()`, `set_brightness()`, `set_color_temperature()`, `set_immediate_light()`, `set_ble_device_and_advertisement_data()`.
+- `LuvoLamp` members: the `ble_device_callback` constructor argument, `address`, `name`, `is_on`, `is_connected`, `state`, `device_info`, `ping()`, `read_device_info()`, `stop()`, `update_scenes()`, `update(refresh_scenes=, disconnect_after=)`, `select_scene()`, `switch_on()`, `switch_off()`, `set_brightness()`, `set_color_temperature()`, `set_immediate_light()`, `set_ble_device_and_advertisement_data()`.
 
 The integration's test suite has its own `FakeLamp` in `tests/conftest.py` that mirrors this surface and must be extended when the integration starts using a new method.
 
 ## Known gaps
 
 - Command deduplication (opcode bit 7) is not implemented.
-- White uplight (saturation 0 with Kelvin in the hue field) is not exposed; `Uplight.hue` only accepts 0..360 degrees.
 - No MTU negotiation: scene names can arrive truncated at the default MTU, which is only logged at debug level.
 - Characteristics `44092847` and `44092848` (`UNKNOWNONE_UUID`, `UNKNOWNTWO_UUID`) are undocumented and unused.
 - The Cloud REST API (second vendor PDF) is not implemented.
-- `find_lamp()` returns only the first lamp found.
+- `find_lamp()` returns only the first lamp found; use `discover_lamps()` for all lamps in range.

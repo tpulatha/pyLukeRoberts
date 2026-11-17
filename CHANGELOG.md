@@ -14,6 +14,13 @@
 
 ### Added
 - `LuvoLamp` can be used as an async context manager.
+- `read_device_info()` reads the standard Device Information Service and
+  returns a `LampInfo` (manufacturer, model, serial number, hardware, firmware
+  and software version); the last result is available as `device_info`.
+- White uplight: `Uplight.white(kelvin, brightness)` and
+  `set_uplight_white(kelvin, brightness)`.
+- `discover_lamps()` returns every lamp in range, not just the first.
+- `examples/hardware_check.py` for manual verification against a real lamp.
 
 ## 0.8.0
 

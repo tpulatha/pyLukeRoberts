@@ -23,6 +23,7 @@ All numbers are hex unless stated. Multi-byte values are big endian.
 | `44092842-…` | `CHARACTERISTIC_UUID` | External API endpoint: write commands, receive responses as indications |
 | `44092844-…` | `CURRENTSCENE_UUID` | Selected scene, one byte |
 | `44092847-…`, `44092848-…` | `UNKNOWNONE_UUID`, `UNKNOWNTWO_UUID` | Unknown, unused |
+| `0000180a-0000-1000-8000-00805f9b34fb` | `MANUFACTURER_NAME_UUID`, `MODEL_NUMBER_UUID`, `SERIAL_NUMBER_UUID`, `HARDWARE_REVISION_UUID`, `FIRMWARE_REVISION_UUID`, `SOFTWARE_REVISION_UUID` | Standard Device Information Service (characteristics `2A29`, `2A24`, `2A25`, `2A27`, `2A26`, `2A28`), read-only UTF-8 strings. The library reads whichever of them the lamp exposes with `read_device_info()` |
 
 `CURRENTSCENE_UUID`: the vendor document only describes *writing* one byte to select a scene, and marks that as deprecated in favour of opcode `05`.
 *Observed:* reading it returns the id of the active scene. This is the only way to learn the lamp's state, and the library relies on it.
@@ -107,7 +108,8 @@ A0 01 02 XX DD DD [SS HH HH BB] [KK KK BB]
 | `BB` | 00..FF | Brightness of that part; 00 turns it off |
 
 With a duration above zero the scene reverts on its own after that time.
-The library converts hue as `int(degrees / 360 * 65535)` and does not expose white uplight.
+The library converts hue as `int(degrees / 360 * 65535)`.
+White uplight is sent with `Uplight.white(kelvin, brightness)` or `set_uplight_white(kelvin, percent)`, which write saturation `00` and the Kelvin value in the hue field.
 
 Examples:
 
@@ -115,6 +117,7 @@ Examples:
 |---|---|
 | `set_hue(139, 100, 4)` | `A0 01 02 01 00 00 FF 62 D7 0A` |
 | `set_downlight(3000, 50)` | `A0 01 02 02 00 00 0B B8 7F` |
+| `set_immediate_light(uplight=Uplight.white(3000, 255))` | `A0 01 02 01 00 00 00 0B B8 FF` |
 
 ### 03 Brightness
 

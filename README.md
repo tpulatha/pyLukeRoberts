@@ -6,15 +6,16 @@ It powers the [Luke Roberts integration for Home Assistant](https://github.com/t
 
 ## Capabilities
 
-- Discover lamps
+- Discover lamps: the first one found, or all lamps in range
 - Switch on and off
 - Read the configured scenes and the current scene
 - Select a scene, or step to the next brighter or dimmer one
 - Set brightness, absolute or relative
 - Set the downlight color temperature, absolute or relative
-- Set the uplight color
+- Set the uplight color, or white at a color temperature
 - Immediate Light: uplight color and downlight white in one command, optionally reverting after a duration
 - Ping with API version and security-code detection
+- Read firmware and model information (Device Information Service)
 - Status codes of every command are checked and raised as typed exceptions
 
 ## Installation
