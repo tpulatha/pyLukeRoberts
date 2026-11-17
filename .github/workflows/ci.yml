@@ -15,7 +15,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install ruff mypy bleak bleak-retry-connector
-      - run: ruff check src tests
+      - run: ruff check src tests examples
+      - run: ruff format --check src tests examples
       - run: mypy
 
   test:
@@ -28,5 +29,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e . pytest pytest-asyncio
-      - run: pytest -q
+      - run: pip install -e . pytest pytest-asyncio pytest-cov
+      - run: pytest -q --cov=pylukeroberts --cov-report=term-missing
