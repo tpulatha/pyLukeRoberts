@@ -16,12 +16,21 @@ from .exceptions import (
     LukeRobertsInvalidVersionError,
     LukeRobertsResponseError,
 )
-from .pylukeroberts import Downlight, LampState, LuvoLamp, Scene, Uplight, find_lamp
+from .pylukeroberts import (
+    Downlight,
+    LampInfo,
+    LampState,
+    LuvoLamp,
+    Scene,
+    Uplight,
+    find_lamp,
+)
 
 __version__ = "0.8.0"
 
 __all__ = [
     "Downlight",
+    "LampInfo",
     "LampState",
     "LukeRobertsBadCommandError",
     "LukeRobertsConnectionError",

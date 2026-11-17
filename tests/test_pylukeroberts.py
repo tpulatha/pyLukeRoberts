@@ -18,6 +18,7 @@ from bleak.exc import BleakError
 import pylukeroberts
 from pylukeroberts import (
     Downlight,
+    LampInfo,
     LukeRobertsConnectionError,
     LukeRobertsError,
     LukeRobertsForbiddenError,
@@ -28,7 +29,16 @@ from pylukeroberts import (
     find_lamp,
 )
 from pylukeroberts import pylukeroberts as module
-from pylukeroberts.const import CHARACTERISTIC_UUID, CURRENTSCENE_UUID
+from pylukeroberts.const import (
+    CHARACTERISTIC_UUID,
+    CURRENTSCENE_UUID,
+    FIRMWARE_REVISION_UUID,
+    HARDWARE_REVISION_UUID,
+    MANUFACTURER_NAME_UUID,
+    MODEL_NUMBER_UUID,
+    SERIAL_NUMBER_UUID,
+    SOFTWARE_REVISION_UUID,
+)
 from pylukeroberts.pylukeroberts import as_bytes, hue_to_bytes, percent_as_byte
 
 Responder = Callable[[bytes], "bytes | None"]
@@ -42,6 +52,7 @@ class FakeLamp:
         self.responder: Responder | None = None
         self.latency = 0.0
         self.current_scene = 0
+        self.device_info: dict[str, bytes] = {}
         self.client = MagicMock()
         self.client.address = "AA:BB:CC:DD:EE:FF"
         self.client.is_connected = True
@@ -50,11 +61,16 @@ class FakeLamp:
         self.client.read_gatt_char = AsyncMock(side_effect=self._read)
         self.client.start_notify = AsyncMock()
         self.client.stop_notify = AsyncMock()
+        self.client.services.get_characteristic = MagicMock(
+            side_effect=lambda uuid: object() if uuid in self.device_info else None
+        )
 
     async def _disconnect(self) -> None:
         self.client.is_connected = False
 
     async def _read(self, uuid: str) -> bytearray:
+        if uuid in self.device_info:
+            return bytearray(self.device_info[uuid])
         assert uuid == CURRENTSCENE_UUID
         return bytearray([self.current_scene])
 
@@ -623,6 +639,59 @@ async def test_hung_read_times_out_and_releases_lock(lamp, fake, client, monkeyp
     client.read_gatt_char.side_effect = fake._read
     await lamp.set_brightness(10)  # the lock was released
     assert fake.written()[-1] == bytes([0xA0, 0x01, 0x03, 10])
+
+
+# --- device information ---------------------------------------------------------
+
+
+async def test_read_device_info_all_fields(lamp, fake):
+    fake.device_info = {
+        MANUFACTURER_NAME_UUID: b"Luke Roberts",
+        MODEL_NUMBER_UUID: b"Model F",
+        SERIAL_NUMBER_UUID: b"12345",
+        HARDWARE_REVISION_UUID: b"2.0",
+        FIRMWARE_REVISION_UUID: b"1.2.3",
+        SOFTWARE_REVISION_UUID: b"4.5",
+    }
+    assert lamp.device_info is None
+    info = await lamp.read_device_info()
+    assert info == LampInfo(
+        manufacturer="Luke Roberts",
+        model="Model F",
+        serial_number="12345",
+        hardware_version="2.0",
+        firmware_version="1.2.3",
+        software_version="4.5",
+    )
+    assert lamp.device_info is info
+
+
+async def test_read_device_info_only_firmware(lamp, fake, client):
+    fake.device_info = {FIRMWARE_REVISION_UUID: b"1.1.1"}
+    info = await lamp.read_device_info()
+    assert info == LampInfo(firmware_version="1.1.1")
+    assert info.manufacturer is None
+    assert info.model is None
+    client.read_gatt_char.assert_awaited_once_with(FIRMWARE_REVISION_UUID)
+
+
+async def test_read_device_info_strips_nul_and_whitespace(lamp, fake):
+    fake.device_info = {
+        FIRMWARE_REVISION_UUID: b" 1.2.3\r\n\x00\x00",
+        MODEL_NUMBER_UUID: b"\x00\x00",
+    }
+    info = await lamp.read_device_info()
+    assert info.firmware_version == "1.2.3"
+    assert info.model is None
+
+
+async def test_read_device_info_failure(lamp, fake, client):
+    fake.device_info = {FIRMWARE_REVISION_UUID: b"1.2.3"}
+    client.read_gatt_char.side_effect = BleakError("boom")
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.read_device_info()
+    client.disconnect.assert_awaited_once()
+    assert lamp.device_info is None
 
 
 def test_get_current_scene_compat(device):

@@ -22,11 +22,15 @@ from .const import (
     CHARACTERISTIC_UUID,
     COMMAND_PREFIX,
     CURRENTSCENE_UUID,
+    FIRMWARE_REVISION_UUID,
+    HARDWARE_REVISION_UUID,
     IMMEDIATE_LIGHT_DOWNLIGHT,
     IMMEDIATE_LIGHT_UPLIGHT,
+    MANUFACTURER_NAME_UUID,
     MAX_KELVIN,
     MAX_SCENE_NAME_BYTES,
     MIN_KELVIN,
+    MODEL_NUMBER_UUID,
     OPCODE_ADJUST_COLOR_TEMPERATURE,
     OPCODE_BRIGHTNESS,
     OPCODE_COLOR_TEMPERATURE,
@@ -39,7 +43,9 @@ from .const import (
     SCENE_DEFAULT,
     SCENE_LIST_END,
     SCENE_OFF,
+    SERIAL_NUMBER_UUID,
     SERVICE_UUID,
+    SOFTWARE_REVISION_UUID,
     STATUS_OK,
 )
 from .exceptions import (
@@ -88,6 +94,28 @@ class LampState:
     current_scene_id: int
     current_scene_name: str | None
     scenes: tuple[Scene, ...]
+
+
+@dataclass(frozen=True)
+class LampInfo:
+    """Contents of the lamp's Device Information Service; absent fields are None."""
+
+    manufacturer: str | None = None
+    model: str | None = None
+    serial_number: str | None = None
+    hardware_version: str | None = None
+    firmware_version: str | None = None
+    software_version: str | None = None
+
+
+_DEVICE_INFO_CHARACTERISTICS = {
+    "manufacturer": MANUFACTURER_NAME_UUID,
+    "model": MODEL_NUMBER_UUID,
+    "serial_number": SERIAL_NUMBER_UUID,
+    "hardware_version": HARDWARE_REVISION_UUID,
+    "firmware_version": FIRMWARE_REVISION_UUID,
+    "software_version": SOFTWARE_REVISION_UUID,
+}
 
 
 @dataclass(frozen=True)
@@ -240,6 +268,7 @@ class LuvoLamp:
         self._pending_min_length = 1
         self._expected_disconnect = False
         self._warned_missing_status = False
+        self._device_info: LampInfo | None = None
 
     # --- properties ------------------------------------------------------
 
@@ -280,6 +309,11 @@ class LuvoLamp:
             if scene.id == self._current_scene:
                 return scene.name
         return None
+
+    @property
+    def device_info(self) -> LampInfo | None:
+        """Device information; None until ``read_device_info()`` has run."""
+        return self._device_info
 
     @property
     def state(self) -> LampState:
@@ -562,6 +596,34 @@ class LuvoLamp:
                 return API_V1
         assert data is not None
         return data[1] if len(data) > 1 else API_V2
+
+    async def read_device_info(self) -> LampInfo:
+        """Read manufacturer, model and version strings from the lamp.
+
+        Characteristics the lamp does not expose are left as None.
+        """
+        values: dict[str, str | None] = {}
+        async with self._operation():
+            try:
+                client = await self._connect_locked()
+                for field, uuid in _DEVICE_INFO_CHARACTERISTICS.items():
+                    if client.services.get_characteristic(uuid) is None:
+                        continue
+                    raw = await asyncio.wait_for(
+                        client.read_gatt_char(uuid), GATT_TIMEOUT
+                    )
+                    text = bytes(raw).decode("utf-8", errors="replace")
+                    values[field] = text.strip("\x00 \t\r\n") or None
+            except _CONNECTION_ERRORS as err:
+                await self._safe_disconnect_locked()
+                raise LukeRobertsConnectionError(
+                    f"Reading device information from {self.address} failed: {err!r}"
+                ) from err
+            except asyncio.CancelledError:
+                await self._safe_disconnect_locked()
+                raise
+        self._device_info = LampInfo(**values)
+        return self._device_info
 
     async def update(
         self, *, refresh_scenes: bool = False, disconnect_after: bool = False
