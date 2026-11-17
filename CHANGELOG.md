@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.0 (unreleased)
+
+### Fixed
+- `connect()` raised raw bleak errors instead of `LukeRobertsConnectionError`.
+- `disconnect()` and `stop()` could raise when the transport failed.
+- A hung GATT operation blocked all later commands; every GATT call now times
+  out after 10 s.
+- A status indication arriving after the 2 s wait was taken as the answer to
+  the next scene query.
+- A scene name cut off inside a multi-byte character ended in a replacement
+  character.
+
+### Added
+- `LuvoLamp` can be used as an async context manager.
+
 ## 0.8.0
 
 ### Breaking
