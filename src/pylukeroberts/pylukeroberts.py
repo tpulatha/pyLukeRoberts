@@ -62,6 +62,9 @@ DISCONNECT_DELAY = 6.0
 RESPONSE_TIMEOUT = 5.0
 COMMAND_RESPONSE_TIMEOUT = 2.0
 
+# Upper bound for a single GATT operation (subscribe, write, read).
+GATT_TIMEOUT = 10.0
+
 # Default ATT MTU 23 leaves 20 bytes of payload per indication.
 _DEFAULT_MTU_PAYLOAD = 20
 _QUERY_SCENE_HEADER = 3
@@ -346,7 +349,10 @@ class LuvoLamp:
         )
         self._client = client
         try:
-            await client.start_notify(CHARACTERISTIC_UUID, self._on_indication)
+            await asyncio.wait_for(
+                client.start_notify(CHARACTERISTIC_UUID, self._on_indication),
+                GATT_TIMEOUT,
+            )
         except BaseException:
             await self._safe_disconnect_locked()
             raise
@@ -451,8 +457,11 @@ class LuvoLamp:
         self._pending = future
         try:
             _LOGGER.debug("Sending %s to [%s]", command.hex(","), self.address)
-            await client.write_gatt_char(
-                char_specifier=CHARACTERISTIC_UUID, data=command, response=True
+            await asyncio.wait_for(
+                client.write_gatt_char(
+                    char_specifier=CHARACTERISTIC_UUID, data=command, response=True
+                ),
+                GATT_TIMEOUT,
             )
             timeout = RESPONSE_TIMEOUT if require_response else COMMAND_RESPONSE_TIMEOUT
             try:
@@ -477,7 +486,9 @@ class LuvoLamp:
     async def _read_current_scene_locked(self) -> None:
         try:
             client = await self._connect_locked()
-            result = await client.read_gatt_char(CURRENTSCENE_UUID)
+            result = await asyncio.wait_for(
+                client.read_gatt_char(CURRENTSCENE_UUID), GATT_TIMEOUT
+            )
         except _CONNECTION_ERRORS as err:
             await self._safe_disconnect_locked()
             raise LukeRobertsConnectionError(

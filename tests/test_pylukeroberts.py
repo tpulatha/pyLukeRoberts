@@ -587,6 +587,20 @@ async def test_update_current_scene_failure(lamp, client):
     client.disconnect.assert_awaited_once()
 
 
+async def test_hung_read_times_out_and_releases_lock(lamp, fake, client, monkeypatch):
+    monkeypatch.setattr(module, "GATT_TIMEOUT", 0.05)
+
+    async def hang(uuid):
+        await asyncio.sleep(3600)
+
+    client.read_gatt_char.side_effect = hang
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.update_current_scene()
+    client.read_gatt_char.side_effect = fake._read
+    await lamp.set_brightness(10)  # the lock was released
+    assert fake.written()[-1] == bytes([0xA0, 0x01, 0x03, 10])
+
+
 def test_get_current_scene_compat(device):
     lamp = LuvoLamp(device)
     lamp._scenes = [Scene(id=5, name="Reading")]
