@@ -462,6 +462,38 @@ async def test_set_hue_invalid_does_not_connect(lamp):
     lamp.establish_mock.assert_not_awaited()
 
 
+async def test_immediate_light_white_uplight(lamp, fake):
+    await lamp.set_immediate_light(uplight=Uplight.white(3000, 255))
+    # saturation 00, hue field carries 3000 K = 0B B8
+    assert fake.written() == [
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0B, 0xB8, 0xFF])
+    ]
+
+
+async def test_set_uplight_white(lamp, fake):
+    await lamp.set_uplight_white(2700, 50)
+    assert fake.written() == [
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x8C, 0x7F])
+    ]
+
+
+def test_white_uplight_validation():
+    with pytest.raises(ValueError):
+        Uplight.white(5000, 10)
+    with pytest.raises(ValueError):
+        Uplight(hue=10, saturation=5, brightness=5, kelvin=3000)
+
+
+async def test_set_uplight_white_invalid_does_not_connect(lamp):
+    with pytest.raises(ValueError):
+        await lamp.set_uplight_white(kelvin=5000, brightness=50)
+    with pytest.raises(ValueError):
+        await lamp.set_uplight_white(kelvin=3000, brightness=101)
+    with pytest.raises(ValueError):
+        await lamp.set_uplight_white(kelvin=3000, brightness=50, duration_ms=70000)
+    lamp.establish_mock.assert_not_awaited()
+
+
 async def test_set_downlight(lamp, fake):
     await lamp.set_downlight(kelvin=3000, brightness=50)
     # 02 Immediate Light, downlight packet: A0 01 02 02 DD DD KK KK BB

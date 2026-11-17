@@ -122,20 +122,37 @@ _DEVICE_INFO_CHARACTERISTICS = {
 class Uplight:
     """Uplight sub-packet of the Immediate Light command (raw wire ranges).
 
-    hue: degrees 0..360, saturation: 0..255, brightness: 0..255.
+    Colored light: hue in degrees 0..360, saturation 0..255, brightness 0..255.
+    White light: use ``Uplight.white(kelvin, brightness)``; on the wire the
+    saturation is 0 and the hue field carries the color temperature.
+
+    Do not send a colored packet with saturation 0: the lamp would read the
+    scaled hue as a color temperature. Use ``white()`` instead.
     """
 
     hue: float
     saturation: int
     brightness: int
+    kelvin: int | None = None
+
+    @classmethod
+    def white(cls, kelvin: int, brightness: int) -> Uplight:
+        """White uplight at a color temperature of 2700..4000 K."""
+        return cls(hue=0, saturation=0, brightness=brightness, kelvin=kelvin)
 
     def __post_init__(self) -> None:
         if not 0 <= self.hue <= 360:
             raise ValueError("Hue value must be between 0 and 360 degrees.")
         _check_byte("Saturation", self.saturation)
         _check_byte("Brightness", self.brightness)
+        if self.kelvin is not None:
+            _check_kelvin(self.kelvin)
+            if self.saturation != 0:
+                raise ValueError("White uplight requires saturation 0.")
 
     def to_bytes(self) -> bytes:
+        if self.kelvin is not None:
+            return bytes([0]) + as_bytes(self.kelvin) + bytes([self.brightness])
         return (
             bytes([self.saturation]) + hue_to_bytes(self.hue) + bytes([self.brightness])
         )
@@ -781,6 +798,15 @@ class LuvoLamp:
             hue=hue,
             saturation=percent_as_byte(saturation)[0],
             brightness=percent_as_byte(brightness)[0],
+        )
+        await self.set_immediate_light(uplight=uplight, duration_ms=duration_ms)
+
+    async def set_uplight_white(
+        self, kelvin: int, brightness: int, duration_ms: int = 0
+    ) -> None:
+        """Set the uplight to white: color temperature and brightness (percent)."""
+        uplight = Uplight.white(
+            kelvin=kelvin, brightness=percent_as_byte(brightness)[0]
         )
         await self.set_immediate_light(uplight=uplight, duration_ms=duration_ms)
 
