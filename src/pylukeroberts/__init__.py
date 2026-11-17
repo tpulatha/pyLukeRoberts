@@ -23,6 +23,7 @@ from .pylukeroberts import (
     LuvoLamp,
     Scene,
     Uplight,
+    discover_lamps,
     find_lamp,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "LuvoLamp",
     "Scene",
     "Uplight",
+    "discover_lamps",
     "find_lamp",
 ]
 

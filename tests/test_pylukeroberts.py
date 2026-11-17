@@ -26,6 +26,7 @@ from pylukeroberts import (
     LuvoLamp,
     Scene,
     Uplight,
+    discover_lamps,
     find_lamp,
 )
 from pylukeroberts import pylukeroberts as module
@@ -37,6 +38,7 @@ from pylukeroberts.const import (
     MANUFACTURER_NAME_UUID,
     MODEL_NUMBER_UUID,
     SERIAL_NUMBER_UUID,
+    SERVICE_UUID,
     SOFTWARE_REVISION_UUID,
 )
 from pylukeroberts.pylukeroberts import as_bytes, hue_to_bytes, percent_as_byte
@@ -750,3 +752,22 @@ async def test_find_lamp_returns_none_when_not_found():
     ) as finder:
         assert await find_lamp(timeout=5.0) is None
     assert finder.call_args.kwargs["timeout"] == 5.0
+
+
+async def test_discover_lamps_returns_only_luke_roberts_lamps():
+    lamp_device = MagicMock()
+    lamp_adv = MagicMock()
+    lamp_adv.service_uuids = [SERVICE_UUID]
+    other_device = MagicMock()
+    other_adv = MagicMock()
+    other_adv.service_uuids = ["0000180f-0000-1000-8000-00805f9b34fb"]
+    found = {
+        "AA:BB:CC:DD:EE:FF": (lamp_device, lamp_adv),
+        "11:22:33:44:55:66": (other_device, other_adv),
+    }
+    with patch(
+        "pylukeroberts.pylukeroberts.BleakScanner.discover",
+        new=AsyncMock(return_value=found),
+    ) as discover:
+        assert await discover_lamps(timeout=3.0) == [lamp_device]
+    assert discover.call_args.kwargs["timeout"] == 3.0

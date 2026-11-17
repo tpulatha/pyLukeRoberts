@@ -194,6 +194,18 @@ async def find_lamp(timeout: float = 10.0) -> BLEDevice | None:
     )
 
 
+async def discover_lamps(timeout: float = 10.0) -> list[BLEDevice]:
+    """Scan for ``timeout`` seconds and return every Luke Roberts lamp found."""
+    found = await BleakScanner.discover(
+        timeout=timeout, return_adv=True, service_uuids=[SERVICE_UUID]
+    )
+    return [
+        device
+        for device, advertisement in found.values()
+        if SERVICE_UUID in advertisement.service_uuids
+    ]
+
+
 def hue_to_bytes(hue: float) -> bytes:
     """Convert a hue in degrees (0-360) to the 16-bit wire format (0-65535)."""
     if not 0 <= hue <= 360:
