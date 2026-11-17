@@ -534,10 +534,16 @@ async def test_update_scenes_error_status_raises(lamp, fake):
     assert lamp.scenes == []
 
 
-async def test_update_scenes_invalid_utf8_is_replaced(lamp, fake):
+async def test_update_scenes_drops_cut_off_multibyte_char(lamp, fake):
     scene_chain(fake, {0: (0xFF, b"Caf\xc3")})  # truncated multibyte char
     await lamp.update_scenes()
-    assert lamp.scenes[0].name == "Caf�"
+    assert lamp.scenes[0].name == "Caf"
+
+
+async def test_update_scenes_invalid_utf8_is_replaced(lamp, fake):
+    scene_chain(fake, {0: (0xFF, b"Ca\xfff")})
+    await lamp.update_scenes()
+    assert lamp.scenes[0].name == "Ca�f"
 
 
 async def test_late_status_is_not_taken_as_scene_response(lamp, fake, monkeypatch):

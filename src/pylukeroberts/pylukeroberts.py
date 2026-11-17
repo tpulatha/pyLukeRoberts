@@ -167,6 +167,17 @@ def percent_as_byte(value: int) -> bytes:
     return int((value / 100) * 255).to_bytes(length=1, byteorder="big")
 
 
+def _decode_scene_name(raw: bytes) -> str:
+    """Decode a scene name, dropping a multi-byte character cut off by the MTU."""
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        if err.reason == "unexpected end of data":
+            raw = raw[: err.start]
+        name = raw.decode("utf-8", errors="replace")
+    return name.rstrip("\x00")
+
+
 def _check_byte(label: str, value: int) -> None:
     if not 0 <= value <= 0xFF:
         raise ValueError(f"{label} must be between 0 and 255.")
@@ -582,7 +593,7 @@ class LuvoLamp:
                 raise LukeRobertsError(f"Malformed scene response {data.hex(',')}")
             next_id = data[2]
             raw_name = data[_QUERY_SCENE_HEADER:]
-            name = raw_name.decode("utf-8", errors="replace").rstrip("\x00")
+            name = _decode_scene_name(raw_name)
             if (
                 len(data) == _DEFAULT_MTU_PAYLOAD
                 and len(raw_name) < MAX_SCENE_NAME_BYTES
