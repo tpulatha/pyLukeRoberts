@@ -389,6 +389,7 @@ async def test_hung_disconnect_times_out(lamp, client, monkeypatch, caplog):
         await asyncio.wait_for(lamp.disconnect(), 1)
     assert any("Error disconnecting" in r.message for r in caplog.records)
     await lamp.set_brightness(20)  # the lock was released
+    client.disconnect.side_effect = None  # keeps the teardown fast
 
 
 @pytest.mark.parametrize("late_status", [b"\xfc", b"\x00"])
