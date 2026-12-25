@@ -8,6 +8,7 @@ indication on the external API characteristic, like the real device does.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -424,6 +425,25 @@ async def test_switch_on_accepted_but_read_back_fails(lamp, client):
     with pytest.raises(LukeRobertsConnectionError):
         await lamp.switch_on()
     assert lamp.is_on
+
+
+async def test_disconnect_during_write_leaves_no_unretrieved_exception(lamp, client):
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unhandled.append(context["message"])
+    )
+
+    async def drop(**kwargs):
+        client.is_connected = False
+        lamp._handle_disconnect(client)
+        raise BleakError("disconnected")
+
+    client.write_gatt_char.side_effect = drop
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.set_brightness(10)
+    gc.collect()
+    await asyncio.sleep(0)
+    assert unhandled == []
 
 
 # --- status codes --------------------------------------------------------------

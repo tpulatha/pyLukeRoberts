@@ -626,6 +626,9 @@ class LuvoLamp:
                     )
                 return None
         finally:
+            if future.done() and not future.cancelled():
+                # Mark as retrieved: nobody awaits it if the write itself failed.
+                future.exception()
             self._pending = None
             self._pending_min_length = 1
         _LOGGER.debug("Response %s from [%s]", data.hex(","), self.address)
