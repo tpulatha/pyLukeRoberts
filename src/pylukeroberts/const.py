@@ -50,6 +50,10 @@ STATUS_FILTERED_DUPLICATE = 0x88
 STATUS_BAD_COMMAND = 0xBC
 STATUS_FORBIDDEN = 0xFC
 
+# Highest percentage sent with OPCODE_BRIGHTNESS. After dimming, 100 can switch
+# the downlight off while the lamp still reports 100 % and on; 99 does not.
+MAX_SAFE_BRIGHTNESS = 99
+
 # Downlight color temperature limits in Kelvin
 MIN_KELVIN = 2700
 MAX_KELVIN = 4000

@@ -29,6 +29,7 @@ from .const import (
     IMMEDIATE_LIGHT_UPLIGHT,
     MANUFACTURER_NAME_UUID,
     MAX_KELVIN,
+    MAX_SAFE_BRIGHTNESS,
     MAX_SCENE_NAME_BYTES,
     MIN_KELVIN,
     MODEL_NUMBER_UUID,
@@ -72,6 +73,10 @@ COMMAND_RESPONSE_TIMEOUT = 2.0
 
 # Upper bound for a single GATT operation (subscribe, write, read).
 GATT_TIMEOUT = 10.0
+
+# The lamp confirms an Immediate Light command sent less than about 0.3 s after
+# Off, but drops it. After 0.5 s it always worked.
+OFF_SETTLE_TIME = 0.5
 
 # Default ATT MTU 23 leaves 20 bytes of payload per indication.
 _DEFAULT_MTU_PAYLOAD = 20
@@ -321,6 +326,7 @@ class LuvoLamp:
         self._current_scene: int = SCENE_OFF
         self._status = _LightStatus()
         self._ping_v7_supported = True
+        self._off_selected_at: float | None = None  # event loop time
         self._ble_device = lamp
         self._advertisement_data = advertisement_data
         self._ble_device_callback = ble_device_callback
@@ -672,11 +678,16 @@ class LuvoLamp:
             self._status = _LightStatus()  # belongs to the previous scene
         self._current_scene = scene_id
 
+    async def _send_locked(self, *payload: int) -> None:
+        await self._exchange_locked(
+            bytes([COMMAND_PREFIX, *payload]), require_response=False
+        )
+
     async def _command(self, *payload: int) -> None:
+        """Send a command that changes the light and read the state back."""
         async with self._operation():
-            await self._exchange_locked(
-                bytes([COMMAND_PREFIX, *payload]), require_response=False
-            )
+            await self._send_locked(*payload)
+            await self._read_state_locked()
 
     # --- queries -----------------------------------------------------------
 
@@ -808,7 +819,92 @@ class LuvoLamp:
             raise ValueError(f"Scene ID {self._current_scene} not found in scene list.")
         return name
 
-    # --- scenes ------------------------------------------------------------
+    # --- scenes, brightness and color temperature ------------------------------
+
+    async def activate(
+        self,
+        scene_id: int | None = None,
+        *,
+        brightness: int | None = None,
+        kelvin: int | None = None,
+    ) -> LampState:
+        """Select a scene, brightness and color temperature as one unit.
+
+        ``scene_id`` 0xFF selects the power-on default scene, ``brightness`` is
+        in percent (100 is sent as 99, see ``MAX_SAFE_BRIGHTNESS``), ``kelvin``
+        is 2700..4000. Omitted values are left to the lamp.
+
+        The commands are sent back to back, because the lamp can fall back to
+        its default scene if anything happens in between. Then the state is
+        read back. If it differs from the request, everything is sent once
+        more; if that does not help either, ``LukeRobertsError`` is raised.
+        """
+        if scene_id is None and brightness is None and kelvin is None:
+            raise ValueError("Nothing to activate.")
+        if scene_id is not None and not 0 <= scene_id <= 0xFF:
+            raise ValueError("Scene id must be between 0 and 255.")
+        if brightness is not None:
+            if not 0 <= brightness <= 100:
+                raise ValueError("Percentage value must be between 0 and 100.")
+            brightness = min(brightness, MAX_SAFE_BRIGHTNESS)
+        if kelvin is not None:
+            _check_kelvin(kelvin)
+        if scene_id == SCENE_OFF and not (brightness is None and kelvin is None):
+            raise ValueError("The Off scene has no brightness or color temperature.")
+        _LOGGER.debug(
+            "Activating scene=%s brightness=%s kelvin=%s on [%s]",
+            scene_id,
+            brightness,
+            kelvin,
+            self.address,
+        )
+        async with self._operation():
+            for _attempt in range(2):
+                if scene_id is not None:
+                    await self._select_scene_locked(scene_id)
+                if brightness is not None:
+                    await self._send_locked(API_V1, OPCODE_BRIGHTNESS, brightness)
+                if kelvin is not None:
+                    await self._send_locked(
+                        API_V1, OPCODE_COLOR_TEMPERATURE, *as_bytes(kelvin)
+                    )
+                await self._read_state_locked()
+                wrong = self._differences(scene_id, brightness, kelvin)
+                if not wrong:
+                    return self.state
+                _LOGGER.debug("Lamp [%s] reports %s", self.address, wrong)
+        raise LukeRobertsError(
+            f"Lamp {self.address} did not take over the requested state: {wrong}"
+        )
+
+    async def _select_scene_locked(self, scene_id: int) -> None:
+        await self._send_locked(API_V2, OPCODE_SELECT_SCENE, scene_id)
+        if scene_id == SCENE_OFF:
+            self._off_selected_at = asyncio.get_running_loop().time()
+        self._status = _LightStatus()  # a selection reverts all changes
+        if scene_id != SCENE_DEFAULT:  # that id is only known to the lamp
+            self._set_current_scene(scene_id)
+
+    def _differences(
+        self, scene_id: int | None, brightness: int | None, kelvin: int | None
+    ) -> str:
+        """Describe where the state read back differs from the request."""
+        status = self._status
+        checks = (
+            ("scene", None if scene_id == SCENE_DEFAULT else scene_id),
+            ("brightness", brightness),
+            ("kelvin", kelvin),
+        )
+        reported = {
+            "scene": self._current_scene,
+            "brightness": status.brightness,
+            "kelvin": status.kelvin,
+        }
+        return ", ".join(
+            f"{name} {reported[name]} instead of {wanted}"
+            for name, wanted in checks
+            if wanted is not None and reported[name] not in (None, wanted)
+        )
 
     async def switch_off(self) -> None:
         """Switch off the lamp."""
@@ -822,31 +918,17 @@ class LuvoLamp:
 
     async def select_scene(self, scene_id: int) -> None:
         """Select a scene; 0xFF selects the power-on default scene."""
-        if not 0 <= scene_id <= 0xFF:
-            raise ValueError("Scene id must be between 0 and 255.")
-        _LOGGER.debug("Selecting scene %s [%s]", scene_id, self.address)
-        async with self._operation():
-            await self._exchange_locked(
-                bytes([COMMAND_PREFIX, API_V2, OPCODE_SELECT_SCENE, scene_id]),
-                require_response=False,
-            )
-            if scene_id == SCENE_DEFAULT:
-                # The default scene id is only known to the lamp.
-                await self._read_current_scene_locked()
-            else:
-                self._set_current_scene(scene_id)
+        await self.activate(scene_id)
 
     async def next_scene_by_brightness(self, direction: int) -> None:
         """Select the next brighter (1) or less bright (-1) scene."""
         if direction not in (-1, 1):
             raise ValueError("Direction must be -1 or 1.")
-        async with self._operation():
-            await self._exchange_locked(
-                bytes([COMMAND_PREFIX, API_V2, OPCODE_NEXT_SCENE_BY_BRIGHTNESS])
-                + direction.to_bytes(1, byteorder="big", signed=True),
-                require_response=False,
-            )
-            await self._read_current_scene_locked()
+        await self._command(
+            API_V2,
+            OPCODE_NEXT_SCENE_BY_BRIGHTNESS,
+            *direction.to_bytes(1, byteorder="big", signed=True),
+        )
 
     # --- light adjustments ---------------------------------------------------
 
@@ -860,6 +942,8 @@ class LuvoLamp:
 
         Changes are lost on power-down; with ``duration_ms`` > 0 the scene
         reverts after that time.
+
+        Shortly after switching off, this waits until the lamp is ready for it.
         """
         if uplight is None and downlight is None:
             raise ValueError("At least one of uplight and downlight is required.")
@@ -875,9 +959,16 @@ class LuvoLamp:
         _LOGGER.debug(
             "Immediate light up=%s down=%s on [%s]", uplight, downlight, self.address
         )
-        await self._command(
-            API_V1, OPCODE_IMMEDIATE_LIGHT, flags, *as_bytes(duration_ms), *payload
-        )
+        async with self._operation():
+            if self._off_selected_at is not None:
+                ready_at = self._off_selected_at + OFF_SETTLE_TIME
+                delay = ready_at - asyncio.get_running_loop().time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            await self._send_locked(
+                API_V1, OPCODE_IMMEDIATE_LIGHT, flags, *as_bytes(duration_ms), *payload
+            )
+            await self._read_state_locked()
 
     async def set_hue(
         self, hue: float, saturation: int, brightness: int, duration_ms: int = 0
@@ -907,10 +998,11 @@ class LuvoLamp:
         await self.set_immediate_light(downlight=downlight, duration_ms=duration_ms)
 
     async def set_color_temperature(self, kelvin: int) -> None:
-        """Set the downlight color temperature of the current scene in Kelvin."""
-        _check_kelvin(kelvin)
-        _LOGGER.debug("Setting color temperature %sK on [%s]", kelvin, self.address)
-        await self._command(API_V1, OPCODE_COLOR_TEMPERATURE, *as_bytes(kelvin))
+        """Set the color temperature of the current scene in Kelvin.
+
+        Changes the downlight and a white uplight; a colored uplight stays.
+        """
+        await self.activate(kelvin=kelvin)
 
     async def adjust_color_temperature(self, delta_kelvin: int) -> None:
         """Shift the downlight color temperature; the lamp clamps the result."""
@@ -923,16 +1015,19 @@ class LuvoLamp:
         )
 
     async def set_brightness(self, brightness: int) -> None:
-        """Set the brightness of the current scene in percent (0-100)."""
-        if not 0 <= brightness <= 100:
-            raise ValueError("Percentage value must be between 0 and 100.")
-        _LOGGER.debug("Setting brightness %s%% on [%s]", brightness, self.address)
-        await self._command(API_V1, OPCODE_BRIGHTNESS, brightness)
+        """Set the brightness of the whole lamp in percent (0-100).
+
+        100 is sent as 99, see ``MAX_SAFE_BRIGHTNESS``. A lamp that is off comes
+        on with its default scene.
+        """
+        await self.activate(brightness=brightness)
 
     async def set_relative_brightness(self, brightness: int) -> None:
         """Adjust the brightness of the current scene by a relative percentage.
 
         Values between -100 and 100; the lamp clamps the result to 0-100%.
+        The result can be 100 %, which after dimming can switch the downlight
+        off (see ``MAX_SAFE_BRIGHTNESS``). Prefer ``set_brightness()``.
         """
         if not -100 <= brightness <= 100:
             raise ValueError("Percentage value must be between -100 and 100.")

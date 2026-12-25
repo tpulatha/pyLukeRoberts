@@ -62,6 +62,8 @@ class FakeLamp:
         self.responder: Responder | None = None
         self.latency = 0.0
         self.current_scene = 0
+        self.default_scene: int | None = None  # None: FF keeps the scene
+        self.log: list[tuple[float, str]] = []  # loop time, "write"/"read" + data
         self.brightness = 60
         self.kelvin = 3000
         self.part_lit = False
@@ -90,7 +92,26 @@ class FakeLamp:
     async def _disconnect(self) -> None:
         self.client.is_connected = False
 
+    def _execute(self, data: bytes) -> None:
+        """Change the simulated state like the real lamp does."""
+        if data[1:3] == b"\x02\x05":
+            self.part_lit = False
+            if data[3] != 0xFF:
+                self.current_scene = data[3]
+            elif self.default_scene is not None:
+                self.current_scene = self.default_scene
+        elif data[1:3] == b"\x01\x03":
+            self.brightness = data[3]
+        elif data[1:3] == b"\x01\x04":
+            self.kelvin = int.from_bytes(data[3:5], "big")
+        elif data[1:3] == b"\x01\x02" and self.current_scene == 0:
+            self.part_lit = True
+
+    def _record(self, entry: str) -> None:
+        self.log.append((asyncio.get_running_loop().time(), entry))
+
     async def _read(self, uuid: str) -> bytearray:
+        self._record(f"read {uuid[:8]}")
         if uuid in self.device_info:
             return bytearray(self.device_info[uuid])
         if uuid == STATUS_UUID:
@@ -108,6 +129,9 @@ class FakeLamp:
             answer = self.responder(data)
         else:
             answer = self.responses.get(data, b"\x00")
+        self._record(f"write {data.hex()}")
+        if answer is None or answer[:1] == b"\x00":
+            self._execute(data)
         if answer is None:
             return
         callback = self.client.start_notify.call_args.args[1]
@@ -386,7 +410,7 @@ async def test_concurrent_commands_are_serialized(lamp, fake):
 async def test_select_scene(lamp, fake):
     await lamp.select_scene(12)
     # 05 Select Scene: A0 02 05 II
-    assert fake.written() == [bytes([0xA0, 0x02, 0x05, 12])]
+    assert fake.written() == [bytes([0xA0, 0x02, 0x05, 12]), PING_V7]
     assert lamp.is_on
     assert lamp.current_scene_id == 12
 
@@ -406,7 +430,9 @@ async def test_switch_off_and_on_reads_default_scene(lamp, fake):
     assert lamp.current_scene_id == 4  # read back, not left stale
     assert fake.written() == [
         bytes([0xA0, 0x02, 0x05, 0x00]),
+        PING_V7,
         bytes([0xA0, 0x02, 0x05, 0xFF]),
+        PING_V7,
     ]
 
 
@@ -423,7 +449,9 @@ async def test_next_scene_by_brightness(lamp, fake):
     # 06 Next Scene by Brightness: A0 02 06 DD, DD signed
     assert fake.written() == [
         bytes([0xA0, 0x02, 0x06, 0xFF]),
+        PING_V7,
         bytes([0xA0, 0x02, 0x06, 0x01]),
+        PING_V7,
     ]
     assert lamp.current_scene_id == 5
     with pytest.raises(ValueError):
@@ -433,10 +461,12 @@ async def test_next_scene_by_brightness(lamp, fake):
 async def test_set_brightness_sends_raw_percent(lamp, fake):
     await lamp.set_brightness(50)
     await lamp.set_brightness(100)
-    # 03 Modify Brightness: A0 01 03 PP with PP in percent 0..100
+    # 03 Modify Brightness: A0 01 03 PP with PP in percent, 100 is sent as 99
     assert fake.written() == [
         bytes([0xA0, 0x01, 0x03, 50]),
-        bytes([0xA0, 0x01, 0x03, 100]),
+        PING_V7,
+        bytes([0xA0, 0x01, 0x03, 99]),
+        PING_V7,
     ]
 
 
@@ -452,7 +482,9 @@ async def test_set_relative_brightness_uses_v2_and_twos_complement(lamp, fake):
     # 08 Relative Brightness: A0 02 08 PP with PP as 8-bit two's complement
     assert fake.written() == [
         bytes([0xA0, 0x02, 0x08, 0xD8]),
+        PING_V7,
         bytes([0xA0, 0x02, 0x08, 0x3C]),
+        PING_V7,
     ]
     with pytest.raises(ValueError):
         await lamp.set_relative_brightness(101)
@@ -461,7 +493,7 @@ async def test_set_relative_brightness_uses_v2_and_twos_complement(lamp, fake):
 async def test_set_color_temperature(lamp, fake):
     await lamp.set_color_temperature(3000)
     # 04 Modify Color Temperature: A0 01 04 KK KK
-    assert fake.written() == [bytes([0xA0, 0x01, 0x04, 0x0B, 0xB8])]
+    assert fake.written() == [bytes([0xA0, 0x01, 0x04, 0x0B, 0xB8]), PING_V7]
     with pytest.raises(ValueError):
         await lamp.set_color_temperature(2000)
 
@@ -472,7 +504,9 @@ async def test_adjust_color_temperature(lamp, fake):
     # 07 Adjust Color Temperature: A0 02 07 KK KK, signed increment
     assert fake.written() == [
         bytes([0xA0, 0x02, 0x07, 0xFE, 0xD4]),
+        PING_V7,
         bytes([0xA0, 0x02, 0x07, 0x01, 0xF4]),
+        PING_V7,
     ]
     with pytest.raises(ValueError):
         await lamp.adjust_color_temperature(40000)
@@ -482,7 +516,8 @@ async def test_set_hue(lamp, fake):
     await lamp.set_hue(hue=180, saturation=100, brightness=50, duration_ms=1000)
     # 02 Immediate Light, uplight packet: A0 01 02 01 DD DD SS HH HH BB
     assert fake.written() == [
-        bytes([0xA0, 0x01, 0x02, 0x01, 0x03, 0xE8, 0xFF, 0x7F, 0xFF, 0x7F])
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x03, 0xE8, 0xFF, 0x7F, 0xFF, 0x7F]),
+        PING_V7,
     ]
 
 
@@ -498,14 +533,16 @@ async def test_immediate_light_white_uplight(lamp, fake):
     await lamp.set_immediate_light(uplight=Uplight.white(3000, 255))
     # saturation 00, hue field carries 3000 K = 0B B8
     assert fake.written() == [
-        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0B, 0xB8, 0xFF])
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0B, 0xB8, 0xFF]),
+        PING_V7,
     ]
 
 
 async def test_set_uplight_white(lamp, fake):
     await lamp.set_uplight_white(2700, 50)
     assert fake.written() == [
-        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x8C, 0x7F])
+        bytes([0xA0, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x8C, 0x7F]),
+        PING_V7,
     ]
 
 
@@ -530,7 +567,8 @@ async def test_set_downlight(lamp, fake):
     await lamp.set_downlight(kelvin=3000, brightness=50)
     # 02 Immediate Light, downlight packet: A0 01 02 02 DD DD KK KK BB
     assert fake.written() == [
-        bytes([0xA0, 0x01, 0x02, 0x02, 0x00, 0x00, 0x0B, 0xB8, 0x7F])
+        bytes([0xA0, 0x01, 0x02, 0x02, 0x00, 0x00, 0x0B, 0xB8, 0x7F]),
+        PING_V7,
     ]
 
 
@@ -551,9 +589,161 @@ async def test_immediate_light_both_packets_in_one_command(lamp, fake):
         duration_ms=0,
     )
     # flags 03: uplight packet first, then downlight packet
-    assert fake.written() == [bytes([160, 1, 2, 3, 0, 0, 255, 0, 0, 128, 10, 140, 255])]
+    assert fake.written() == [
+        bytes([160, 1, 2, 3, 0, 0, 255, 0, 0, 128, 10, 140, 255]),
+        PING_V7,
+    ]
     with pytest.raises(ValueError):
         await lamp.set_immediate_light()
+
+
+# --- activate() ----------------------------------------------------------------
+
+
+async def test_activate_sends_everything_before_reading(lamp, fake):
+    fake.default_scene = 4
+    state = await lamp.activate(0xFF, brightness=100, kelvin=3000)
+    assert [entry for _, entry in fake.log] == [
+        "write a00205ff",
+        "write a0010363",  # 100 is sent as 99
+        "write a001040bb8",
+        "read 44092844",
+        "write a00700",
+    ]
+    assert state == lamp.state
+    assert (state.current_scene_id, state.brightness, state.kelvin) == (4, 99, 3000)
+    assert state.is_on
+
+
+async def test_activate_sends_only_what_is_requested(lamp, fake):
+    await lamp.activate(kelvin=2700)
+    await lamp.activate(3, brightness=0)
+    assert fake.written() == [
+        bytes([0xA0, 0x01, 0x04, 0x0A, 0x8C]),
+        PING_V7,
+        bytes([0xA0, 0x02, 0x05, 3]),
+        bytes([0xA0, 0x01, 0x03, 0]),
+        PING_V7,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs"),
+    [
+        ((), {}),
+        ((256,), {}),
+        ((-1,), {}),
+        ((3,), {"brightness": 101}),
+        ((3,), {"brightness": -1}),
+        ((3,), {"kelvin": 2699}),
+        ((0,), {"brightness": 50}),
+        ((0,), {"kelvin": 3000}),
+    ],
+)
+async def test_activate_invalid_does_not_connect(lamp, args, kwargs):
+    with pytest.raises(ValueError):
+        await lamp.activate(*args, **kwargs)
+    lamp.establish_mock.assert_not_awaited()
+
+
+async def test_activate_corrects_a_wrong_scene_once(lamp, fake, monkeypatch):
+    """The lamp sometimes ends in its default scene instead."""
+    execute = fake._execute
+    selections = 0
+
+    def fall_back_once(data):
+        nonlocal selections
+        execute(data)
+        if data[1:3] == b"\x02\x05":
+            selections += 1
+            if selections == 1:
+                fake.current_scene = 1
+
+    monkeypatch.setattr(fake, "_execute", fall_back_once)
+    state = await lamp.activate(7, brightness=20)
+    sequence = [bytes([0xA0, 0x02, 0x05, 7]), bytes([0xA0, 0x01, 0x03, 20]), PING_V7]
+    assert fake.written() == sequence * 2
+    assert state.current_scene_id == 7
+
+
+@pytest.mark.parametrize(
+    ("request_", "raw_status", "message"),
+    [
+        ({"scene_id": 7}, None, "scene 1 instead of 7"),
+        ({"brightness": 20}, status_bytes(3000, 21, 1), "brightness 21 instead of 20"),
+        ({"kelvin": 2700}, status_bytes(3000, 20, 1), "kelvin 3000 instead of 2700"),
+    ],
+)
+async def test_activate_fails_after_second_wrong_state(
+    lamp, fake, monkeypatch, request_, raw_status, message
+):
+    fake.current_scene = 1
+    fake.raw_status = raw_status
+    monkeypatch.setattr(fake, "_execute", lambda data: None)
+    with pytest.raises(LukeRobertsError, match=message):
+        await lamp.activate(**request_)
+    assert fake.written().count(PING_V7) == 2
+    assert lamp.current_scene_id == 1  # what the lamp really reports
+
+
+async def test_activate_skips_values_the_lamp_does_not_report(lamp, fake):
+    fake.raw_status = b"\xff" * 8
+    state = await lamp.activate(7, brightness=20, kelvin=3000)
+    assert (state.brightness, state.kelvin) == (None, None)
+    assert fake.written().count(PING_V7) == 1
+
+
+async def test_set_brightness_while_off_reports_the_default_scene(
+    lamp, fake, monkeypatch
+):
+    await lamp.switch_off()
+    execute = fake._execute
+
+    def come_on(data):
+        execute(data)
+        fake.current_scene = 4
+
+    monkeypatch.setattr(fake, "_execute", come_on)
+    await lamp.set_brightness(20)
+    assert lamp.is_on
+    assert lamp.state.current_scene_id == 4
+    assert lamp.state.brightness == 20
+
+
+async def test_reselecting_the_scene_updates_the_status(lamp, fake):
+    await lamp.activate(3, brightness=20)
+    fake.brightness = 80  # the scene's own value is back
+    await lamp.select_scene(3)
+    assert lamp.state.brightness == 80
+
+
+async def test_immediate_light_waits_after_off(lamp, fake, monkeypatch):
+    assert module.OFF_SETTLE_TIME == 0.5
+    monkeypatch.setattr(module, "OFF_SETTLE_TIME", 0.1)
+    await lamp.switch_off()
+    await lamp.set_downlight(3000, 50)
+    times = {entry[:14]: when for when, entry in fake.log}
+    assert times["write a0010202"] - times["write a0020500"] >= 0.1
+    assert lamp.current_scene_id == 0
+    assert lamp.is_on  # read back: a part is lit
+
+
+async def test_immediate_light_does_not_wait_otherwise(lamp, fake, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(module, "OFF_SETTLE_TIME", 0.05)
+    await lamp.switch_off()
+    await asyncio.sleep(0.06)
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    await lamp.set_downlight(3000, 50)
+    await lamp.set_downlight(3000, 60)
+    sleep.assert_not_awaited()
+
+
+async def test_immediate_light_reads_the_state_back(lamp, fake):
+    await lamp.select_scene(3)
+    fake.kelvin = 3500
+    await lamp.set_downlight(3500, 50)
+    assert lamp.state.kelvin == 3500
 
 
 # --- ping ------------------------------------------------------------------------
@@ -785,7 +975,7 @@ async def test_hung_read_times_out_and_releases_lock(lamp, fake, client, monkeyp
         await lamp.update_current_scene()
     client.read_gatt_char.side_effect = fake._read
     await lamp.set_brightness(10)  # the lock was released
-    assert fake.written()[-1] == bytes([0xA0, 0x01, 0x03, 10])
+    assert fake.written()[-2] == bytes([0xA0, 0x01, 0x03, 10])
 
 
 # --- device information ---------------------------------------------------------
