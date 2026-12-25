@@ -9,7 +9,7 @@ All numbers are hex unless stated. Multi-byte values are big endian.
 ## Device behaviour
 
 - Bluetooth LE 4.0 or later. One central connection at a time.
-- The lamp ends a connection after 8 s of inactivity (firmware 1.1.1+). The library disconnects itself after 6 s idle.
+- The vendor document says the lamp ends a connection after 8 s of inactivity (firmware 1.1.1+). *Observed:* it drops the connection 6.0 s after the last command, and reads do not count as activity (dropped after 6.2 s with a read every second). The library disconnects itself after 4 s idle.
 - The Luke Roberts phone app holds connections to all lamps in range while it is in the foreground, which blocks every other central. Conversely, a third-party connection makes the lamp show as "Offline" in the app, so connections should be short.
 - If a security code is set in the app (firmware 1.1.0+), the lamp still accepts connections but answers every API command with status `FC`.
 - A scene is a full LED configuration created in the app, identified by a one-byte id. Id `00` is the fixed Off scene. Ids can be reused after a scene is deleted.

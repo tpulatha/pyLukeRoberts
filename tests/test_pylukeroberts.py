@@ -319,7 +319,7 @@ async def test_context_manager_stops_lamp(establish, device, client):
 
 async def test_reconnects_after_external_disconnect(lamp, client):
     await lamp.set_brightness(10)
-    lamp._handle_disconnect(client)  # lamp dropped the link (8 s timeout)
+    lamp._handle_disconnect(client)  # lamp dropped the link (idle)
     assert not lamp.is_connected
     await lamp.set_brightness(20)
     assert lamp.establish_mock.await_count == 2
@@ -444,6 +444,51 @@ async def test_disconnect_during_write_leaves_no_unretrieved_exception(lamp, cli
     gc.collect()
     await asyncio.sleep(0)
     assert unhandled == []
+
+
+def test_idle_delay_is_shorter_than_the_lamps():
+    # The lamp disconnects 6.0 s after the last command.
+    assert module.DISCONNECT_DELAY == 4.0
+
+
+async def test_command_is_sent_again_if_connection_drops_before_ack(lamp, fake, client):
+    await lamp.set_brightness(10)
+
+    async def drop_once(**kwargs):
+        client.write_gatt_char.side_effect = fake._write
+        client.is_connected = False
+        lamp._handle_disconnect(client)
+        raise BleakError("disconnected")
+
+    client.write_gatt_char.side_effect = drop_once
+    await lamp.set_brightness(20)
+    command = bytes([0xA0, 0x01, 0x03, 20])
+    assert fake.written()[2:] == [command, command, PING_V7]
+    assert lamp.establish_mock.await_count == 2
+
+
+async def test_command_is_sent_again_only_once(lamp, fake, client):
+    async def drop(**kwargs):
+        client.is_connected = False
+        raise BleakError("disconnected")
+
+    client.write_gatt_char.side_effect = drop
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.set_brightness(20)
+    assert len(fake.written()) == 2
+
+
+async def test_acknowledged_command_is_not_sent_again(lamp, fake, client):
+    fake.responses[bytes([0xA0, 0x01, 0x03, 20])] = None
+
+    async def acknowledge_then_drop(**kwargs):
+        client.is_connected = False
+        asyncio.get_running_loop().call_soon(lamp._handle_disconnect, client)
+
+    client.write_gatt_char.side_effect = acknowledge_then_drop
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.set_brightness(20)
+    assert len(fake.written()) == 1
 
 
 # --- status codes --------------------------------------------------------------

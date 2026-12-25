@@ -59,7 +59,7 @@ if __name__ == "__main__":
 More scripts are in [`examples/`](examples).
 
 The lamp accepts one Bluetooth connection at a time.
-The library connects on demand and disconnects after 6 seconds of inactivity; close the Luke Roberts phone app if the lamp cannot be reached.
+The library connects on demand and disconnects after 4 seconds of inactivity; close the Luke Roberts phone app if the lamp cannot be reached.
 
 Brightness and color changes modify the active scene temporarily.
 The lamp reverts them on a scene change or power cycle and cannot report them back; only the scene list and the current scene can be read.

@@ -46,7 +46,8 @@ One instance per lamp. Public methods are coroutines that connect on demand.
 
 **Connection lifecycle.**
 `_connect_locked()` uses `bleak_retry_connector.establish_connection` with `BleakClientWithServiceCache`, then subscribes to indications on the API characteristic.
-The connection stays open for `disconnect_delay` (default 6 s) after the last operation, because the lamp itself drops idle connections after 8 s and reconnecting per command is slow.
+The connection stays open for `disconnect_delay` (default 4 s) after the last operation, because reconnecting per command is slow and the lamp itself drops the connection 6 s after the last command.
+If the connection drops before the write of a command was acknowledged, `_exchange_locked()` reconnects and sends it once more.
 `ble_device_callback` is asked for a fresh `BLEDevice` on every connect attempt, which is how Home Assistant picks the best adapter or proxy.
 
 **Serialization.**

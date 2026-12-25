@@ -60,9 +60,10 @@ from .exceptions import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Lamps terminate connections after 8 seconds of inactivity, so disconnect
-# just before they do rather than paying the reconnect cost per command.
-DISCONNECT_DELAY = 6.0
+# Lamps terminate connections 6.0 s after the last command (measured; the vendor
+# document says 8 s). Disconnect safely before that, but keep the connection for
+# a while rather than paying the reconnect cost per command.
+DISCONNECT_DELAY = 4.0
 
 # How long to wait for the indication carrying a command's status code.
 # Queries (scene list, ping) need the payload, so a missing answer is an error.
@@ -86,6 +87,10 @@ _QUERY_SCENE_HEADER = 3
 _STATUS_LENGTH = 8
 
 _CONNECTION_ERRORS = (BleakError, OSError, EOFError, asyncio.TimeoutError)
+
+
+class _DroppedBeforeAckError(BleakError):
+    """The connection dropped before the lamp acknowledged a write."""
 
 
 @dataclass(frozen=True)
@@ -297,8 +302,8 @@ class LuvoLamp:
 
     Connections are established on demand with bleak-retry-connector and kept
     open for ``disconnect_delay`` seconds after the last operation, so bursts
-    of commands reuse one connection. The lamp itself drops idle connections
-    after 8 seconds.
+    of commands reuse one connection. The lamp itself drops the connection
+    6 seconds after the last command.
 
     All GATT traffic is serialized: only one command is in flight at a time,
     and the idle timer is paused while an operation runs. Every command's
@@ -571,9 +576,17 @@ class LuvoLamp:
             await self._safe_disconnect_locked()
         try:
             client = await self._connect_locked()
-            data = await self._write_and_wait(
-                client, command, require_response, min_length=min_length
-            )
+            try:
+                data = await self._write_and_wait(
+                    client, command, require_response, min_length=min_length
+                )
+            except _DroppedBeforeAckError:
+                _LOGGER.debug("Connection dropped, sending again [%s]", self.address)
+                await self._safe_disconnect_locked()
+                client = await self._connect_locked()
+                data = await self._write_and_wait(
+                    client, command, require_response, min_length=min_length
+                )
         except _CONNECTION_ERRORS as err:
             await self._safe_disconnect_locked()
             raise LukeRobertsConnectionError(
@@ -603,12 +616,17 @@ class LuvoLamp:
         self._pending_min_length = min_length
         try:
             _LOGGER.debug("Sending %s to [%s]", command.hex(","), self.address)
-            await asyncio.wait_for(
-                client.write_gatt_char(
-                    char_specifier=CHARACTERISTIC_UUID, data=command, response=True
-                ),
-                GATT_TIMEOUT,
-            )
+            try:
+                await asyncio.wait_for(
+                    client.write_gatt_char(
+                        char_specifier=CHARACTERISTIC_UUID, data=command, response=True
+                    ),
+                    GATT_TIMEOUT,
+                )
+            except _CONNECTION_ERRORS as err:
+                if client.is_connected:
+                    raise
+                raise _DroppedBeforeAckError(repr(err)) from err
             timeout = RESPONSE_TIMEOUT if require_response else COMMAND_RESPONSE_TIMEOUT
             try:
                 data = await asyncio.wait_for(future, timeout)
