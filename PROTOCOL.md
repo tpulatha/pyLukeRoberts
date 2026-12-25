@@ -191,7 +191,7 @@ The change is reverted by the next scene selection. *Observed:* that includes se
 - `PP` is an absolute percentage for the whole lamp. Every scene has its own value (7 to 100 % on the test lamp), and this command can raise it as well as lower it.
 - It dims both parts, including an uplight that was set to a bright color before. An uplight set after dimming comes on bright while the downlight stays dim.
 - On a lamp that is off, the default scene comes on dimmed (5 of 5).
-- After `00` the status reports 1 % (one test). The library accepts that as success. Use scene 0 to switch the lamp off.
+- After `00` the lamp stays lit at its dimmest, and the status reports 1 % and on (tested on one lamp). The library accepts that as success. Use scene 0 to switch the lamp off.
 - **100 is not safe.** After dimming to 15 %, sending 100 switched the downlight off (6 of 6, tested on one scene). The status still said 100 % and on, and a color temperature command did not bring it back. 99 and 50 worked (one round each). A scene whose own value is 100 % is fine. The library sends 99 instead (`MAX_SAFE_BRIGHTNESS`).
 
 `set_brightness(50)` sends `A0 01 03 32`.
