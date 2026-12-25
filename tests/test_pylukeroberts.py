@@ -58,9 +58,12 @@ class FakeLamp:
     """Answers writes with indications after an optional latency."""
 
     def __init__(self) -> None:
-        self.responses: dict[bytes, bytes | None] = {}
+        self.responses: dict[bytes, bytes | None] = {
+            bytes([0xA0, 0x02, 0x00]): b"\x00\x08"
+        }
         self.responder: Responder | None = None
         self.latency = 0.0
+        self.connection = 0
         self.current_scene = 0
         self.default_scene: int | None = None  # None: FF keeps the scene
         self.log: list[tuple[float, str]] = []  # loop time, "write"/"read" + data
@@ -91,6 +94,7 @@ class FakeLamp:
 
     async def _disconnect(self) -> None:
         self.client.is_connected = False
+        self.connection += 1
 
     def _execute(self, data: bytes) -> None:
         """Change the simulated state like the real lamp does."""
@@ -136,7 +140,13 @@ class FakeLamp:
             return
         callback = self.client.start_notify.call_args.args[1]
         loop = asyncio.get_running_loop()
-        loop.call_later(self.latency, callback, None, bytearray(answer))
+        connection = self.connection
+
+        def indicate() -> None:
+            if connection == self.connection:  # nothing arrives after a disconnect
+                callback(None, bytearray(answer))
+
+        loop.call_later(self.latency, indicate)
 
     def written(self) -> list[bytes]:
         return [
@@ -379,6 +389,32 @@ async def test_hung_disconnect_times_out(lamp, client, monkeypatch, caplog):
         await asyncio.wait_for(lamp.disconnect(), 1)
     assert any("Error disconnecting" in r.message for r in caplog.records)
     await lamp.set_brightness(20)  # the lock was released
+
+
+@pytest.mark.parametrize("late_status", [b"\xfc", b"\x00"])
+async def test_late_status_is_not_taken_as_answer_to_next_command(
+    lamp, fake, client, monkeypatch, late_status
+):
+    monkeypatch.setattr(module, "COMMAND_RESPONSE_TIMEOUT", 0.05)
+    first = bytes([0xA0, 0x01, 0x03, 10])
+    fake.responses[first] = late_status
+    fake.latency = 0.08  # arrives when the next command is already waiting
+    async with lamp._operation():
+        await lamp._send_locked(*first[1:])
+        fake.latency = 0.045
+        answer = await lamp._exchange_locked(
+            bytes([0xA0, 0x02, 0x00]), require_response=True
+        )
+    assert answer == b"\x00\x08"
+    client.disconnect.assert_awaited_once()
+    assert lamp.establish_mock.await_count == 2
+
+
+async def test_status_without_data_is_unknown(lamp, fake):
+    fake.responses[PING_V7] = b"\x00"
+    await lamp.select_scene(3)
+    assert lamp.state.brightness is None
+    assert lamp.is_on
 
 
 # --- status codes --------------------------------------------------------------

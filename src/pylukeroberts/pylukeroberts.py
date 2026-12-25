@@ -339,6 +339,7 @@ class LuvoLamp:
         self._pending_min_length = 1
         self._expected_disconnect = False
         self._warned_missing_status = False
+        self._status_overdue = False
         self._device_info: LampInfo | None = None
 
     # --- properties ------------------------------------------------------
@@ -475,6 +476,7 @@ class LuvoLamp:
             ble_device_callback=self._get_ble_device,
         )
         self._client = client
+        self._status_overdue = False
         try:
             await asyncio.wait_for(
                 client.start_notify(CHARACTERISTIC_UUID, self._on_indication),
@@ -563,6 +565,10 @@ class LuvoLamp:
 
         Must be called inside ``_operation()``.
         """
+        if self._status_overdue:
+            # The missing status of the previous command could still arrive and
+            # be taken as the answer to this one. A new connection rules it out.
+            await self._safe_disconnect_locked()
         try:
             client = await self._connect_locked()
             data = await self._write_and_wait(
@@ -609,6 +615,7 @@ class LuvoLamp:
             except asyncio.TimeoutError:
                 if require_response:
                     raise
+                self._status_overdue = True
                 if not self._warned_missing_status:
                     self._warned_missing_status = True
                     _LOGGER.warning(
@@ -656,7 +663,6 @@ class LuvoLamp:
                 data = await self._exchange_locked(
                     bytes([COMMAND_PREFIX, API_V7, OPCODE_PING]),
                     require_response=True,
-                    min_length=2,
                 )
             except LukeRobertsInvalidVersionError:
                 self._ping_v7_supported = False
