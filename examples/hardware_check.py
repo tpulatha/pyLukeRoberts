@@ -58,22 +58,17 @@ async def main():
         await step(
             "white uplight 2700 K",
             lamp.set_immediate_light(uplight=Uplight.white(2700, 255)),
-            "A: uplight is WARM WHITE",
+            "uplight is WARM WHITE",
         )
         await step(
             "white uplight 4000 K",
             lamp.set_immediate_light(uplight=Uplight.white(4000, 255)),
-            "A: uplight is COOL WHITE",
+            "uplight is COOL WHITE",
         )
         await step(
             "colored uplight",
             lamp.set_immediate_light(uplight=Uplight(0, 255, 255)),
             "uplight is RED",
-        )
-        await step(
-            "uplight saturation 0",
-            lamp.set_immediate_light(uplight=Uplight(30, 0, 255)),
-            "B: note what the uplight shows now (and whether this step FAILED)",
         )
         await step(
             "downlight 3000 K at 50 %",

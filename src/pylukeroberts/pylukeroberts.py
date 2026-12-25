@@ -171,8 +171,8 @@ class Uplight:
     White light: use ``Uplight.white(kelvin, brightness)``; on the wire the
     saturation is 0 and the hue field carries the color temperature.
 
-    Do not send a colored packet with saturation 0: the lamp would read the
-    scaled hue as a color temperature. Use ``white()`` instead.
+    A colored packet with saturation 0 is rejected, because the lamp would read
+    the scaled hue as a color temperature. Use ``white()`` instead.
     """
 
     hue: float
@@ -194,6 +194,8 @@ class Uplight:
             _check_kelvin(self.kelvin)
             if self.saturation != 0:
                 raise ValueError("White uplight requires saturation 0.")
+        elif self.saturation == 0:
+            raise ValueError("Saturation 0 is white: use Uplight.white() instead.")
 
     def to_bytes(self) -> bytes:
         if self.kelvin is not None:
@@ -1004,7 +1006,10 @@ class LuvoLamp:
     async def set_hue(
         self, hue: float, saturation: int, brightness: int, duration_ms: int = 0
     ) -> None:
-        """Set the uplight color as HSB in percent, optionally reverting."""
+        """Set the uplight color as HSB in percent, optionally reverting.
+
+        Saturation 0 is rejected; use ``set_uplight_white()`` for white.
+        """
         uplight = Uplight(
             hue=hue,
             saturation=percent_as_byte(saturation)[0],

@@ -670,6 +670,18 @@ async def test_set_uplight_white(lamp, fake):
     ]
 
 
+def test_colored_uplight_with_saturation_0_is_rejected():
+    # the lamp would read the scaled hue as a color temperature
+    with pytest.raises(ValueError, match=r"Uplight\.white\(\)"):
+        Uplight(hue=30, saturation=0, brightness=255)
+
+
+async def test_set_hue_with_saturation_0_does_not_connect(lamp):
+    with pytest.raises(ValueError, match=r"Uplight\.white\(\)"):
+        await lamp.set_hue(hue=30, saturation=0, brightness=50)
+    lamp.establish_mock.assert_not_awaited()
+
+
 def test_white_uplight_validation():
     with pytest.raises(ValueError):
         Uplight.white(5000, 10)
