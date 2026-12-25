@@ -8,10 +8,11 @@ It powers the [Luke Roberts integration for Home Assistant](https://github.com/t
 
 - Discover lamps: the first one found, or all lamps in range
 - Switch on and off
-- Read the configured scenes and the current scene
-- Select a scene, or step to the next brighter or dimmer one
+- Read the configured scenes, the current scene, brightness, color temperature and whether the lamp is on
+- Select a scene, or step to the next or previous one in the scene list
 - Set brightness, absolute or relative
-- Set the downlight color temperature, absolute or relative
+- Set the color temperature, absolute or relative
+- Activate scene, brightness and color temperature in one step, checked by reading the state back
 - Set the uplight color, or white at a color temperature
 - Immediate Light: uplight color and downlight white in one command, optionally reverting after a duration
 - Ping with API version and security-code detection
@@ -42,12 +43,14 @@ async def main():
     async with LuvoLamp(device) as lamp:
         state = await lamp.update()
         print(f"{state.current_scene_name} (id {state.current_scene_id})")
+        print(f"on: {state.is_on}, {state.brightness} %, {state.kelvin} K")
         for scene in state.scenes:
             print(scene.id, scene.name)
 
         await lamp.select_scene(12)
         await lamp.set_brightness(50)                              # percent
         await lamp.set_color_temperature(3000)                     # Kelvin, 2700-4000
+        await lamp.activate(12, brightness=50, kelvin=3000)        # all three in one step
         await lamp.set_hue(hue=139, saturation=100, brightness=4)  # degrees, percent, percent
         await lamp.switch_off()
 
@@ -62,7 +65,11 @@ The lamp accepts one Bluetooth connection at a time.
 The library connects on demand and disconnects after 4 seconds of inactivity; close the Luke Roberts phone app if the lamp cannot be reached.
 
 Brightness and color changes modify the active scene temporarily.
-The lamp reverts them on a scene change or power cycle and cannot report them back; only the scene list and the current scene can be read.
+The lamp reverts them on a scene change, when the active scene is selected again, and on a power cycle.
+The brightness of the whole lamp and the color temperature of the downlight can be read; the uplight color and the state of the single parts cannot.
+On some firmware `brightness` and `kelvin` may be `None`.
+
+A brightness of 100 % is sent as 99 %, because after dimming the lamp can switch its downlight off at 100 %.
 
 ## Error handling
 
@@ -70,6 +77,7 @@ All errors derive from `LukeRobertsError`:
 
 | Exception | Meaning |
 |---|---|
+| `LukeRobertsError` itself | Unusable answer, or the lamp did not take over the requested state after two attempts |
 | `LukeRobertsConnectionError` | Lamp not reachable, BLE operation failed or timed out |
 | `LukeRobertsResponseError` | The lamp answered with a non-success status (`.status` holds the code); base class of the following |
 | `LukeRobertsForbiddenError` | Status FC: a security code is set in the Luke Roberts app |

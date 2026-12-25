@@ -17,6 +17,7 @@ from pylukeroberts import (
     Uplight,
     discover_lamps,
 )
+from pylukeroberts.const import SCENE_DEFAULT
 
 PAUSE = 3.0
 results: list[tuple[str, str]] = []
@@ -76,7 +77,14 @@ async def main():
             "downlight is half bright",
         )
         await step(
-            "next brighter scene", lamp.next_scene_by_brightness(1), "scene changed"
+            "next scene in the list", lamp.next_scene_by_brightness(1), "scene changed"
+        )
+        await step("brightness 0 %", lamp.set_brightness(0), "whole lamp dark")
+        await step("switch off", lamp.switch_off(), "lamp is off")
+        await step(
+            "from off: default scene, 30 %, 2700 K",
+            lamp.activate(SCENE_DEFAULT, brightness=30, kelvin=2700),
+            "lamp comes on dim and warm",
         )
         await step("restore scene", lamp.select_scene(original), "back to the start")
     print("\nSummary")

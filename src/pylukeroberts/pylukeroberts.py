@@ -954,7 +954,11 @@ class LuvoLamp:
         await self.activate(scene_id)
 
     async def next_scene_by_brightness(self, direction: int) -> None:
-        """Select the next brighter (1) or less bright (-1) scene."""
+        """Select the next (1) or previous (-1) scene.
+
+        Named after the vendor document. Lamps were seen to follow the order of
+        the scene list instead of the brightness, and to stop at both ends.
+        """
         if direction not in (-1, 1):
             raise ValueError("Direction must be -1 or 1.")
         await self._command(
