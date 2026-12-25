@@ -367,6 +367,20 @@ async def test_idle_disconnect_swallows_transport_errors(lamp, client):
     client.disconnect.assert_awaited_once()
 
 
+async def test_hung_disconnect_times_out(lamp, client, monkeypatch, caplog):
+    monkeypatch.setattr(module, "GATT_TIMEOUT", 0.05)
+
+    async def hang():
+        await asyncio.sleep(3600)
+
+    await lamp.set_brightness(10)
+    client.disconnect.side_effect = hang
+    with caplog.at_level(logging.DEBUG):
+        await asyncio.wait_for(lamp.disconnect(), 1)
+    assert any("Error disconnecting" in r.message for r in caplog.records)
+    await lamp.set_brightness(20)  # the lock was released
+
+
 # --- status codes --------------------------------------------------------------
 
 

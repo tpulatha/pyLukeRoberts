@@ -528,7 +528,7 @@ class LuvoLamp:
         if client is not None and client.is_connected:
             self._expected_disconnect = True
             _LOGGER.debug("Disconnecting the lamp [%s]", self.address)
-            await client.disconnect()
+            await asyncio.wait_for(client.disconnect(), GATT_TIMEOUT)
 
     async def _safe_disconnect_locked(self) -> None:
         try:
