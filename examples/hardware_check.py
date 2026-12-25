@@ -79,7 +79,9 @@ async def main():
         await step(
             "next scene in the list", lamp.next_scene_by_brightness(1), "scene changed"
         )
-        await step("brightness 0 %", lamp.set_brightness(0), "whole lamp dark")
+        await step(
+            "brightness 0 %", lamp.activate(brightness=0), "whole lamp at its dimmest"
+        )
         await step("switch off", lamp.switch_off(), "lamp is off")
         await step(
             "from off: default scene, 30 %, 2700 K",

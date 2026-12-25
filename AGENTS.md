@@ -70,6 +70,7 @@ If the status of a plain command is missing, the connection is closed before the
 `activate(scene_id, brightness=, kelvin=)` is the only place that sends these three. `select_scene()`, `switch_on()`, `switch_off()`, `set_brightness()` and `set_color_temperature()` call it.
 It sends the commands back to back (a pause or a read in between can make the lamp fall back to its default scene), reads the state back, repeats everything once if a value differs, and then raises `LukeRobertsError`.
 It sends brightness 100 as 99 (`MAX_SAFE_BRIGHTNESS`), because 100 can switch the downlight off.
+The lamp reports 1 % after brightness 0, which counts as success.
 `set_immediate_light()` waits until 0.5 s after Off (`OFF_SETTLE_TIME`), because the lamp confirms but drops an earlier one.
 
 **State.**

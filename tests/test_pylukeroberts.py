@@ -106,7 +106,7 @@ class FakeLamp:
             elif self.default_scene is not None:
                 self.current_scene = self.default_scene
         elif data[1:3] == b"\x01\x03":
-            self.brightness = data[3]
+            self.brightness = max(data[3], 1)  # the lamp turns 0 into 1
         elif data[1:3] == b"\x01\x04":
             self.kelvin = int.from_bytes(data[3:5], "big")
         elif data[1:3] == b"\x01\x02" and self.current_scene == 0:
@@ -592,6 +592,12 @@ async def test_set_brightness_sends_raw_percent(lamp, fake):
         bytes([0xA0, 0x01, 0x03, 99]),
         PING_V7,
     ]
+
+
+async def test_set_brightness_0_accepts_the_1_percent_the_lamp_reports(lamp, fake):
+    await lamp.set_brightness(0)
+    assert fake.written() == [bytes([0xA0, 0x01, 0x03, 0]), PING_V7]  # not repeated
+    assert lamp.state.brightness == 1
 
 
 async def test_set_brightness_invalid_does_not_connect(lamp):

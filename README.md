@@ -70,6 +70,7 @@ The brightness of the whole lamp and the color temperature of the downlight can 
 On some firmware `brightness` and `kelvin` may be `None`.
 
 A brightness of 100 % is sent as 99 %, because after dimming the lamp can switch its downlight off at 100 %.
+After a brightness of 0 % the lamp reports 1 %; use `switch_off()` to switch it off.
 
 ## Error handling
 

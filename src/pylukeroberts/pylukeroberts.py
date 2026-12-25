@@ -923,6 +923,8 @@ class LuvoLamp:
     ) -> str:
         """Describe where the state read back differs from the request."""
         status = self._status
+        if brightness == 0 and status.brightness == 1:
+            brightness = 1  # the lamp turns 0 % into 1 %
         checks = (
             ("scene", None if scene_id == SCENE_DEFAULT else scene_id),
             ("brightness", brightness),
@@ -1057,8 +1059,9 @@ class LuvoLamp:
     async def set_brightness(self, brightness: int) -> None:
         """Set the brightness of the whole lamp in percent (0-100).
 
-        100 is sent as 99, see ``MAX_SAFE_BRIGHTNESS``. A lamp that is off comes
-        on with its default scene.
+        100 is sent as 99, see ``MAX_SAFE_BRIGHTNESS``. After 0 the lamp
+        reports 1; use ``switch_off()`` to switch it off. A lamp that is off
+        comes on with its default scene.
         """
         await self.activate(brightness=brightness)
 
