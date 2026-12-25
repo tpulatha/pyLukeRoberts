@@ -40,8 +40,16 @@ from pylukeroberts.const import (
     SERIAL_NUMBER_UUID,
     SERVICE_UUID,
     SOFTWARE_REVISION_UUID,
+    STATUS_UUID,
 )
 from pylukeroberts.pylukeroberts import as_bytes, hue_to_bytes, percent_as_byte
+
+PING_V7 = bytes([0xA0, 0x07, 0x00])
+
+
+def status_bytes(kelvin: int, percent: int, on: int) -> bytes:
+    return b"\x88\xf4\x18\x71" + kelvin.to_bytes(2, "little") + bytes([percent, on])
+
 
 Responder = Callable[[bytes], "bytes | None"]
 
@@ -54,6 +62,10 @@ class FakeLamp:
         self.responder: Responder | None = None
         self.latency = 0.0
         self.current_scene = 0
+        self.brightness = 60
+        self.kelvin = 3000
+        self.part_lit = False
+        self.raw_status: bytes | None = None  # overrides the computed status
         self.device_info: dict[str, bytes] = {}
         self.client = MagicMock()
         self.client.address = "AA:BB:CC:DD:EE:FF"
@@ -64,8 +76,16 @@ class FakeLamp:
         self.client.start_notify = AsyncMock()
         self.client.stop_notify = AsyncMock()
         self.client.services.get_characteristic = MagicMock(
-            side_effect=lambda uuid: object() if uuid in self.device_info else None
+            side_effect=lambda uuid: (
+                object() if uuid in self.device_info or uuid == STATUS_UUID else None
+            )
         )
+
+    def status(self) -> bytes:
+        if self.raw_status is not None:
+            return self.raw_status
+        on = self.part_lit or self.current_scene != 0
+        return status_bytes(self.kelvin, self.brightness, int(on))
 
     async def _disconnect(self) -> None:
         self.client.is_connected = False
@@ -73,6 +93,8 @@ class FakeLamp:
     async def _read(self, uuid: str) -> bytearray:
         if uuid in self.device_info:
             return bytearray(self.device_info[uuid])
+        if uuid == STATUS_UUID:
+            return bytearray(self.status())
         assert uuid == CURRENTSCENE_UUID
         return bytearray([self.current_scene])
 
@@ -80,7 +102,9 @@ class FakeLamp:
         assert char_specifier == CHARACTERISTIC_UUID
         assert response is True
         data = bytes(data)
-        if self.responder is not None:
+        if data == PING_V7 and data not in self.responses:
+            answer = b"\x00" + self.status()
+        elif self.responder is not None:
             answer = self.responder(data)
         else:
             answer = self.responses.get(data, b"\x00")
@@ -638,9 +662,92 @@ async def test_update_reads_scene_list_once(lamp, fake):
     assert state.scenes == (Scene(0, "Off"), Scene(2, "Hell"))
     queries = len(fake.written())
     await lamp.update()
-    assert len(fake.written()) == queries  # scene list not re-read
+    assert fake.written()[queries:] == [PING_V7]  # scene list not re-read
     await lamp.update(refresh_scenes=True)
-    assert len(fake.written()) == 2 * queries
+    assert len(fake.written()) == 2 * queries + 1
+
+
+async def test_update_reads_status(lamp, fake, client):
+    scene_chain(fake, {0: (2, b"Off"), 2: (0xFF, b"Hell")})
+    fake.current_scene = 2
+    # 3300 K = 0C E4, little endian in the status
+    fake.raw_status = bytes.fromhex("88f41871e40c2a01")
+    state = await lamp.update()
+    assert (state.is_on, state.brightness, state.kelvin) == (True, 42, 3300)
+    assert fake.written()[-1] == PING_V7
+    client.read_gatt_char.assert_awaited_once_with(CURRENTSCENE_UUID)
+
+
+async def test_update_reports_on_when_only_a_part_is_lit(lamp, fake):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.part_lit = True
+    state = await lamp.update()
+    assert state.current_scene_id == 0
+    assert state.is_on
+    assert lamp.is_on
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        bytes.fromhex("ffffffff00ffffff"),  # seen on a real lamp
+        status_bytes(3000, 101, 1),
+        status_bytes(3000, 50, 2),
+        status_bytes(3000, 50, 1)[:7],
+    ],
+)
+async def test_implausible_status_is_unknown_not_an_error(lamp, fake, raw):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.current_scene = 3
+    fake.raw_status = raw
+    state = await lamp.update()
+    assert state.brightness is None
+    assert state.kelvin is None
+    assert state.is_on  # from the scene id
+    fake.current_scene = 0
+    assert not (await lamp.update()).is_on
+
+
+async def test_status_fallback_without_ping_v7(lamp, fake, client):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.current_scene = 2
+    fake.responses[PING_V7] = b"\x87"
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = b"\x00\x06"
+    state = await lamp.update()
+    assert (state.is_on, state.brightness, state.kelvin) == (True, 60, 3000)
+    client.read_gatt_char.assert_awaited_with(STATUS_UUID)
+    await lamp.update()
+    # V7 is tried once per instance
+    assert fake.written()[1:] == [PING_V7, *[bytes([0xA0, 0x02, 0x00])] * 2]
+
+
+async def test_status_fallback_without_characteristic(lamp, fake, client):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.current_scene = 2
+    fake.responses[PING_V7] = b"\x87"
+    client.services.get_characteristic.side_effect = lambda uuid: None
+    state = await lamp.update()
+    assert (state.is_on, state.brightness, state.kelvin) == (True, None, None)
+
+
+@pytest.mark.parametrize("v7_answer", [b"\xfc", b"\x87"])
+async def test_every_update_detects_security_code(lamp, fake, v7_answer):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    await lamp.update()
+    fake.responses[PING_V7] = v7_answer
+    fake.responses[bytes([0xA0, 0x02, 0x00])] = b"\xfc"
+    with pytest.raises(LukeRobertsForbiddenError):
+        await lamp.update()
+
+
+async def test_scene_change_forgets_the_old_status(lamp, fake):
+    scene_chain(fake, {0: (0xFF, b"Off")})
+    fake.current_scene = 2
+    assert (await lamp.update()).brightness == 60
+    fake.current_scene = 0
+    await lamp.update_current_scene()
+    assert lamp.state.brightness is None
+    assert not lamp.is_on
 
 
 async def test_update_disconnect_after(lamp, fake, client):

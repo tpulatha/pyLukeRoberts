@@ -19,6 +19,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 from .const import (
     API_V1,
     API_V2,
+    API_V7,
     CHARACTERISTIC_UUID,
     COMMAND_PREFIX,
     CURRENTSCENE_UUID,
@@ -47,6 +48,7 @@ from .const import (
     SERVICE_UUID,
     SOFTWARE_REVISION_UUID,
     STATUS_OK,
+    STATUS_UUID,
 )
 from .exceptions import (
     LukeRobertsConnectionError,
@@ -75,6 +77,9 @@ GATT_TIMEOUT = 10.0
 _DEFAULT_MTU_PAYLOAD = 20
 _QUERY_SCENE_HEADER = 3
 
+# Length of the status bytes in STATUS_UUID and in the answer to ping V7.
+_STATUS_LENGTH = 8
+
 _CONNECTION_ERRORS = (BleakError, OSError, EOFError, asyncio.TimeoutError)
 
 
@@ -88,12 +93,42 @@ class Scene:
 
 @dataclass(frozen=True)
 class LampState:
-    """Immutable snapshot of what is known about the lamp."""
+    """Immutable snapshot of what is known about the lamp.
+
+    ``brightness`` (percent, whole lamp) and ``kelvin`` (downlight) are None
+    when the lamp does not report them.
+    """
 
     is_on: bool
     current_scene_id: int
     current_scene_name: str | None
     scenes: tuple[Scene, ...]
+    brightness: int | None = None
+    kelvin: int | None = None
+
+
+@dataclass(frozen=True)
+class _LightStatus:
+    """Decoded status bytes; every field is None if the lamp has no valid ones."""
+
+    is_on: bool | None = None
+    brightness: int | None = None
+    kelvin: int | None = None
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> _LightStatus:
+        """Decode the status bytes, which are little endian unlike the commands.
+
+        Bytes 0..3 are constant, 4..5 Kelvin, 6 percent, 7 on flag. The lamp
+        can answer with FF bytes, so implausible data means "unknown".
+        """
+        if len(raw) < _STATUS_LENGTH or raw[6] > 100 or raw[7] > 1:
+            return cls()
+        return cls(
+            is_on=raw[7] == 1,
+            brightness=raw[6],
+            kelvin=int.from_bytes(raw[4:6], byteorder="little"),
+        )
 
 
 @dataclass(frozen=True)
@@ -284,7 +319,8 @@ class LuvoLamp:
         """
         self._scenes: list[Scene] = []
         self._current_scene: int = SCENE_OFF
-        self._is_on: bool = False
+        self._status = _LightStatus()
+        self._ping_v7_supported = True
         self._ble_device = lamp
         self._advertisement_data = advertisement_data
         self._ble_device_callback = ble_device_callback
@@ -318,8 +354,10 @@ class LuvoLamp:
 
     @property
     def is_on(self) -> bool:
-        """Whether the lamp is on, based on the last known scene."""
-        return self._is_on
+        """Whether the lamp is on, as last reported or based on the scene."""
+        if self._status.is_on is not None:
+            return self._status.is_on
+        return self._current_scene != SCENE_OFF
 
     @property
     def scenes(self) -> list[Scene]:
@@ -348,10 +386,12 @@ class LuvoLamp:
     def state(self) -> LampState:
         """Immutable snapshot of the known lamp state."""
         return LampState(
-            is_on=self._is_on,
+            is_on=self.is_on,
             current_scene_id=self._current_scene,
             current_scene_name=self.current_scene_name,
             scenes=tuple(self._scenes),
+            brightness=self._status.brightness,
+            kelvin=self._status.kelvin,
         )
 
     def set_ble_device_and_advertisement_data(
@@ -578,25 +618,59 @@ class LuvoLamp:
         _LOGGER.debug("Response %s from [%s]", data.hex(","), self.address)
         return data
 
-    async def _read_current_scene_locked(self) -> None:
+    async def _read_characteristic_locked(self, uuid: str, what: str) -> bytes:
         try:
             client = await self._connect_locked()
-            result = await asyncio.wait_for(
-                client.read_gatt_char(CURRENTSCENE_UUID), GATT_TIMEOUT
+            return bytes(
+                await asyncio.wait_for(client.read_gatt_char(uuid), GATT_TIMEOUT)
             )
         except _CONNECTION_ERRORS as err:
             await self._safe_disconnect_locked()
             raise LukeRobertsConnectionError(
-                f"Reading the current scene from {self.address} failed: {err!r}"
+                f"Reading the {what} from {self.address} failed: {err!r}"
             ) from err
         except asyncio.CancelledError:
             await self._safe_disconnect_locked()
             raise
-        self._set_current_scene(int.from_bytes(result, byteorder="big", signed=False))
+
+    async def _read_current_scene_locked(self) -> None:
+        raw = await self._read_characteristic_locked(CURRENTSCENE_UUID, "current scene")
+        self._set_current_scene(int.from_bytes(raw, byteorder="big", signed=False))
+
+    async def _read_state_locked(self) -> None:
+        """Read the current scene and the status bytes.
+
+        The status comes from ping V7: as an API command it also detects a
+        security code. Lamps without V7 get a plain ping and a read instead.
+        """
+        await self._read_current_scene_locked()
+        raw = b""
+        if self._ping_v7_supported:
+            try:
+                data = await self._exchange_locked(
+                    bytes([COMMAND_PREFIX, API_V7, OPCODE_PING]),
+                    require_response=True,
+                    min_length=2,
+                )
+            except LukeRobertsInvalidVersionError:
+                self._ping_v7_supported = False
+            else:
+                assert data is not None
+                raw = data[1:]
+        if not self._ping_v7_supported:
+            await self._ping_locked()
+            client = self._client
+            if (
+                client is not None
+                and client.services.get_characteristic(STATUS_UUID) is not None
+            ):
+                raw = await self._read_characteristic_locked(STATUS_UUID, "status")
+        self._status = _LightStatus.from_bytes(raw)
 
     def _set_current_scene(self, scene_id: int) -> None:
+        if scene_id != self._current_scene:
+            self._status = _LightStatus()  # belongs to the previous scene
         self._current_scene = scene_id
-        self._is_on = scene_id != SCENE_OFF
 
     async def _command(self, *payload: int) -> None:
         async with self._operation():
@@ -612,17 +686,20 @@ class LuvoLamp:
         Raises LukeRobertsForbiddenError if a security code is set.
         """
         async with self._operation():
-            try:
-                data = await self._exchange_locked(
-                    bytes([COMMAND_PREFIX, API_V2, OPCODE_PING]),
-                    require_response=True,
-                )
-            except LukeRobertsInvalidVersionError:
-                await self._exchange_locked(
-                    bytes([COMMAND_PREFIX, API_V1, OPCODE_PING]),
-                    require_response=True,
-                )
-                return API_V1
+            return await self._ping_locked()
+
+    async def _ping_locked(self) -> int:
+        try:
+            data = await self._exchange_locked(
+                bytes([COMMAND_PREFIX, API_V2, OPCODE_PING]),
+                require_response=True,
+            )
+        except LukeRobertsInvalidVersionError:
+            await self._exchange_locked(
+                bytes([COMMAND_PREFIX, API_V1, OPCODE_PING]),
+                require_response=True,
+            )
+            return API_V1
         assert data is not None
         return data[1] if len(data) > 1 else API_V2
 
@@ -657,7 +734,7 @@ class LuvoLamp:
     async def update(
         self, *, refresh_scenes: bool = False, disconnect_after: bool = False
     ) -> LampState:
-        """Refresh the current scene, and the scene list if needed.
+        """Refresh the current scene and status, and the scene list if needed.
 
         The scene list is read on the first call or when ``refresh_scenes`` is
         set. With ``disconnect_after`` the connection is closed right away
@@ -667,7 +744,7 @@ class LuvoLamp:
         async with self._operation(idle_delay=0 if disconnect_after else None):
             if refresh_scenes or not self._scenes:
                 await self._query_scenes_locked()
-            await self._read_current_scene_locked()
+            await self._read_state_locked()
         return self.state
 
     async def update_scenes(self) -> None:
@@ -708,7 +785,7 @@ class LuvoLamp:
         self._scenes = scenes
 
     async def update_current_scene(self) -> None:
-        """Read the current scene from the lamp."""
+        """Read only the current scene id; ``update()`` also reads the status."""
         _LOGGER.debug("Read current scene from Lamp [%s]", self.address)
         async with self._operation():
             await self._read_current_scene_locked()

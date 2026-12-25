@@ -5,16 +5,18 @@ CHARACTERISTIC_UUID = "44092842-0567-11e6-b862-0002a5d5c51b"
 
 CURRENTSCENE_UUID = "44092844-0567-11e6-b862-0002a5d5c51b"
 
-UNKNOWNONE_UUID = "44092847-0567-11e6-b862-0002a5d5c51b"
+# Undocumented: brightness, color temperature and on flag, see PROTOCOL.md
+STATUS_UUID = "44092847-0567-11e6-b862-0002a5d5c51b"
 UNKNOWNTWO_UUID = "44092848-0567-11e6-b862-0002a5d5c51b"
 
 # External API command framing: A0 <version> <opcode> <parameters...>
 COMMAND_PREFIX = 0xA0
 API_V1 = 0x01
 API_V2 = 0x02
+API_V7 = 0x07  # undocumented: ping V7 answers with the status bytes
 
 # Opcodes and the API version byte the spec assigns them to
-OPCODE_PING = 0x00  # V1 and V2
+OPCODE_PING = 0x00  # V1, V2 and V7
 OPCODE_QUERY_SCENE = 0x01  # V1
 OPCODE_IMMEDIATE_LIGHT = 0x02  # V1
 OPCODE_BRIGHTNESS = 0x03  # V1
