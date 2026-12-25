@@ -887,8 +887,12 @@ class LuvoLamp:
         await self._send_locked(API_V2, OPCODE_SELECT_SCENE, scene_id)
         if scene_id == SCENE_OFF:
             self._off_selected_at = asyncio.get_running_loop().time()
-        self._status = _LightStatus()  # a selection reverts all changes
-        if scene_id != SCENE_DEFAULT:  # that id is only known to the lamp
+        # A selection reverts all changes, so the old status is void.
+        if scene_id == SCENE_DEFAULT:
+            # That id is only known to the lamp, but it is never Off.
+            self._status = _LightStatus(is_on=True)
+        else:
+            self._status = _LightStatus()
             self._set_current_scene(scene_id)
 
     def _differences(

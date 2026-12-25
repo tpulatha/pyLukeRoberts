@@ -418,6 +418,14 @@ async def test_status_without_data_is_unknown(lamp, fake):
     assert lamp.is_on
 
 
+async def test_switch_on_accepted_but_read_back_fails(lamp, client):
+    await lamp.switch_off()
+    client.read_gatt_char.side_effect = BleakError("boom")
+    with pytest.raises(LukeRobertsConnectionError):
+        await lamp.switch_on()
+    assert lamp.is_on
+
+
 # --- status codes --------------------------------------------------------------
 
 
